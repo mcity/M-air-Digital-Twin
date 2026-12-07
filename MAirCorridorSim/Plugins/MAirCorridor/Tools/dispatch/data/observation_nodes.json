@@ -1,0 +1,17 @@
+{
+  "format": "maircorridor-observation-nodes/1",
+  "synthetic": true,
+  "NOTE": "INVENTED FOR A DEMONSTRATION. These stand for the corridor's ground sensor sites. The positions, names and ranges are placeholders, not a survey of real equipment: replace this file when the real sites and their measured coverage are known. Ranges are metres from the node, by what is sensed: rid is Remote ID broadcast reception, adsb is ADS-B reception, radar is detection of aircraft that broadcast nothing.",
+  "nodes": [
+    {"id": "N1", "name": "Willow Run", "lon": -83.5350, "lat": 42.2440,
+     "ranges_m": {"rid": 4000, "adsb": 60000, "radar": 3000}},
+    {"id": "N2", "name": "Ypsilanti", "lon": -83.6240, "lat": 42.2510,
+     "ranges_m": {"rid": 4000, "adsb": 60000, "radar": 3000}},
+    {"id": "N3", "name": "Washtenaw at US-23", "lon": -83.6790, "lat": 42.2600,
+     "ranges_m": {"rid": 4000, "adsb": 60000, "radar": 3000}},
+    {"id": "N4", "name": "Medical campus", "lon": -83.7285, "lat": 42.2835,
+     "ranges_m": {"rid": 4000, "adsb": 60000, "radar": 3000}},
+    {"id": "N5", "name": "Mcity", "lon": -83.6985, "lat": 42.3005,
+     "ranges_m": {"rid": 4000, "adsb": 60000, "radar": 3000}}
+  ]
+}

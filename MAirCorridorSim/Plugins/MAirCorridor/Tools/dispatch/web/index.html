@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M-Air Digital Twin: Dispatch</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">M-Air Digital Twin <span>Dispatch</span></div>
+  <label class="pick">Scenario <select id="scenario"></select></label>
+  <div class="demo-note" title="The wind forecast, road congestion, traffic, observation nodes and vehicle figures are stand-ins made for this demonstration.">Demonstration: mocked data sources</div>
+</header>
+<main>
+  <div id="map"></div>
+  <aside>
+    <section id="request"></section>
+
+    <section>
+      <h2>Live picture</h2>
+      <div id="layers" class="layers"></div>
+      <div id="feed" class="small"></div>
+    </section>
+
+    <section>
+      <h2>Wind along the route <span class="tag" id="wind-tag">mock</span></h2>
+      <div id="wind-sites" class="small"></div>
+      <div class="chart" id="wind-chart"></div>
+    </section>
+
+    <section>
+      <h2>Planning advisor</h2>
+      <ul id="advisor" class="findings"></ul>
+    </section>
+
+    <section>
+      <h2>Simulate the trip</h2>
+      <div class="row">
+        <button id="run" class="primary">Run drone and ambulance</button>
+        <span id="stale" class="small warn-text" hidden>Conditions changed: run again</span>
+      </div>
+      <div id="result" hidden>
+        <div class="cards">
+          <div class="card" id="card-drone"></div>
+          <div class="card" id="card-ambulance"></div>
+        </div>
+        <div id="verdict" class="verdict"></div>
+        <h3>Drone battery over the trip</h3>
+        <div class="chart" id="battery-chart"></div>
+        <div class="row playback">
+          <button id="play">Play on map</button>
+          <label>Speed <select id="speed"><option value="30">30x</option><option value="60" selected>60x</option><option value="120">120x</option></select></label>
+          <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Time in the trip">
+          <span id="clock" class="small mono">0:00</span>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Challenge injection</h2>
+      <div class="row">
+        <select id="challenge-type" aria-label="Challenge"></select>
+        <button id="inject">Inject</button>
+        <button id="reset" class="quiet">Clear all</button>
+      </div>
+      <div id="challenge-desc" class="small"></div>
+      <div id="challenge-params" class="params"></div>
+      <ul id="challenges" class="chips"></ul>
+    </section>
+
+    <section>
+      <h2>Fly it in the simulator</h2>
+      <p class="small">Flies the drone's route in the M-Air level with this scenario's wind and battery model. The simulator must already be running (<code>./run_corridor.sh</code>) with no other client connected.</p>
+      <div class="row">
+        <button id="fly">Fly in simulator</button>
+        <label>Speed <select id="time-scale"><option value="1" selected>1x (real time)</option><option value="2">2x</option><option value="4">4x</option></select></label>
+        <button id="stop" class="quiet" disabled>Stop</button>
+      </div>
+      <div id="flight" class="flight small"></div>
+      <pre id="flight-log" class="log" hidden></pre>
+    </section>
+    <footer class="small">Map data &copy; OpenStreetMap contributors. Every aircraft shown is generated; none exists.</footer>
+  </aside>
+</main>
+<div id="tip" class="tip" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -121,6 +121,25 @@ recorded, to `flights/<time>/`. The mission format, recording options and the ma
 (`scripts/mission_planner.sh`) are documented in
 [the tools guide](MAirCorridorSim/Plugins/MAirCorridor/Tools/README.md).
 
+**With other aircraft in the sky.** Add generated traffic to a flight: light aircraft, airliners
+into Detroit Metro, a medevac helicopter, small drones broadcasting Remote ID, or an intruder placed
+head-on to your drone. None of it is real, all of it is labelled synthetic, and the same seed gives
+the same traffic every time.
+
+```bash
+scripts/fly_mission.sh missions/mcity_circle.json --traffic corridor_background
+scripts/fly_mission.sh missions/mcity_circle.json --traffic head_on_encounter
+```
+
+The traffic is written to the flight folder and shown in the level by an *M-Air Live Traffic* actor.
+
+Live aircraft can be shown too, from the OpenSky Network or from an ADS-B API of your choosing
+(airplanes.live is the documented example), on their own or beside generated traffic. No provider is
+built in: you name one in a small configuration file and accept its terms there before anything is
+asked of it.
+Scenarios, the track format and the Remote ID record are in
+[the surveillance guide](MAirCorridorSim/Plugins/MAirCorridor/Tools/SURVEILLANCE.md).
+
 **On the keyboard.**
 
 ```bash

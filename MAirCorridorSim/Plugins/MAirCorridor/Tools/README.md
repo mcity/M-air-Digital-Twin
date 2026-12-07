@@ -20,6 +20,7 @@ Unreal Engine Landscapes. The M-Air corridor is one example; nothing here is spe
 | [`realflight.py`](realflight.py) | **A real flight into a mission**, and one flight measured against another | |
 | [`recover_video.py`](recover_video.py) | Makes a video playable again after a recording was cut short | |
 | [`adsb.py`](adsb.py) | **Real aircraft overhead** from the OpenSky Network, in this landscape's frame | |
+| [`surveillance/`](surveillance) | **Traffic from any source**: generated aircraft and Remote ID drones, an ADS-B API you choose, replay, one track format. [`SURVEILLANCE.md`](SURVEILLANCE.md) | |
 | [`airspace.py`](airspace.py) | **A mission as declared airspace**: 4D volumes, conformance, and the operation's lifecycle | |
 | [`geofences.py`](geofences.py) | Geofences, ED-269 import, and the strategic check every operation must pass | |
 | [`geoid.py`](geoid.py) | Between GPS heights and this landscape's heights, from NOAA's GEOID18 | |
@@ -828,7 +829,15 @@ py -3.10 adsb.py --once                             what is overhead right now
 py -3.10 adsb.py --watch --snapshot D:/temp/traffic.json      keep a file up to date for Unreal
 py -3.10 adsb.py --watch --record traffic.jsonl     keep the history
 py -3.10 adsb.py --replay traffic.jsonl             play it back, no network, no credits
+py -3.10 adsb.py --watch --source mock --scenario surveillance/scenarios/corridor_background.json
+                                                    generated traffic instead, no network at all
+py -3.10 adsb.py --watch --source api               an ADS-B API you have chosen and configured
+py -3.10 adsb.py --watch --source api,mock --scenario ...     live and generated together
 ```
+
+OpenSky is one source of several. Generated traffic (ADS-B aircraft and Remote ID drones, the same
+every time for the same seed), scripted encounters and the replay of a recording come through the
+same interface and the same track format: see [`SURVEILLANCE.md`](SURVEILLANCE.md).
 
 ```
 callsign  icao24          lon        lat     alt m     agl m      kt    trk   age
@@ -947,7 +956,8 @@ provider, cut down to one feed.
 
 ### In the planner
 
-**Show aircraft from the ADS-B feed** in the planner turns the feed on. Aircraft are drawn as
+**Show aircraft from the traffic source** in the planner turns the feed on, from the **Source**
+chosen beside it: OpenSky, generated traffic, or a recording. Aircraft are drawn as
 chevrons pointing along their track, labelled with callsign and height above the ground, and the
 panel reads out what is up there and what is in the way:
 

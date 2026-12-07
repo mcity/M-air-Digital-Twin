@@ -1,0 +1,76 @@
+{
+  "name": "kidney_yip_to_umh",
+  "plan": null,
+  "scene": "scene_mcity.jsonc",
+  "drone": "Drone1",
+  "takeoff_height": 20.0,
+  "land_at_end": true,
+  "yaw_mode": "forward",
+  "intent": {},
+  "start": {
+    "lon": -83.535,
+    "lat": 42.2415,
+    "height": 0.0,
+    "reference": "agl"
+  },
+  "lidar_mount": null,
+  "robot_config": null,
+  "NOTE": "Dispatcher demo, Scenario A: a donor kidney from Willow Run Airport to U-M Hospital. The landing point is the flight-proven 'Motts' waypoint of mcity_to_motts.json, standing in for a delivery pad that has not been chosen.",
+  "FRAME": "lon/lat in WGS84 degrees; height in metres, 'agl' above the ground beneath the point, 'msl' above sea level, or 'sim' up in the simulator (Unreal Z / 100, flown at exactly that height); speed m/s; hold_s seconds",
+  "waypoints": [
+    {
+      "name": "Willow Run (KYIP)",
+      "lon": -83.535,
+      "lat": 42.2415,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    },
+    {
+      "name": "Ypsilanti south",
+      "lon": -83.573416,
+      "lat": 42.24957,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    },
+    {
+      "name": "Ypsilanti west",
+      "lon": -83.611842,
+      "lat": 42.25764,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    },
+    {
+      "name": "Pittsfield",
+      "lon": -83.650278,
+      "lat": 42.26571,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    },
+    {
+      "name": "Ann Arbor east",
+      "lon": -83.688724,
+      "lat": 42.27378,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    },
+    {
+      "name": "U-M Hospital",
+      "lon": -83.72718,
+      "lat": 42.28185,
+      "height": 100.0,
+      "reference": "agl",
+      "speed": 19.5,
+      "hold_s": 0.0
+    }
+  ]
+}

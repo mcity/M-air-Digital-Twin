@@ -1,0 +1,60 @@
+// Scenario A: a donor kidney from Willow Run Airport to U-M Hospital on a calm day: the same request, a light wind.
+//
+// EVERY NUMBER HERE IS INVENTED FOR A DEMONSTRATION. The wind stands for a JOULES along-path
+// forecast, the congestion for live road traffic data, and the drone and ambulance figures for
+// vehicles of their class. None is a measurement, a forecast or a manufacturer's figure.
+{
+  "format": "maircorridor-dispatch/1",
+  "name": "Kidney delivery, calm day",
+  "synthetic": true,
+  "request": {
+    "cargo": "Donor kidney, on ice",
+    "requested_by": "Michigan Medicine dispatch",
+    "from": {"name": "Willow Run Airport (KYIP)", "lon": -83.5350, "lat": 42.2415},
+    "to": {"name": "U-M Hospital", "lon": -83.72718, "lat": 42.28185}
+  },
+  // The drone is used only if the simulation shows it landing with this much battery left.
+  "policy": {"min_reserve_pct": 50},
+
+  "mission": "../../missions/kidney_yip_to_umh.json",
+
+  // A stand-in for a delivery drone of the Blueflite class. Illustrative, not manufacturer data.
+  "drone": {
+    "name": "Delivery drone (Blueflite-class stand-in)",
+    "cruise_ms": 19.5, "max_airspeed_ms": 34.0, "climb_ms": 4.0, "descent_ms": 3.0,
+    "battery_wh": 1085.0, "start_pct": 100.0,
+    "base_w": 1200.0, "drag_k": 0.075, "climb_w_per_ms": 120.0, "turbulence_k": 0.01
+  },
+  "ambulance": {
+    "name": "Ambulance, lights and siren",
+    "speed_factor": 1.22, "congestion_relief": 0.5, "max_ms": 36.0,
+    "depart_delay_s": 60, "arrive_delay_s": 30
+  },
+
+  // Wind is named by where it comes FROM, true bearing. A light south-westerly: little of it
+  // is on the nose of a route that runs about 286 degrees.
+  "wind": {
+    "issued": "mock forecast for the demonstration",
+    "surface": {"speed_ms": 1.5, "from_deg": 240, "ref_height_m": 10},
+    "shear_exponent": 0.2,
+    "gust_factor": 1.1,
+    "segments": []
+  },
+
+  "road": {
+    "route": "../data/road_route_yip_umh.json",
+    // factor: the share of free-flow speed being made (1 clear, 0.5 half speed).
+    "congestion": [
+      {"road": "West Michigan Avenue", "factor": 0.7, "note": "downtown Ypsilanti"},
+      {"road": "West Cross Street", "factor": 0.6, "note": "Eastern Michigan University"},
+      {"from_km": 15.3, "to_km": 18.2, "factor": 0.55, "note": "Washtenaw Avenue, US-23 to Stadium"}
+    ]
+  },
+
+  "traffic": "../traffic/kidney_route_traffic.json",
+  "nodes": "../data/observation_nodes.json",
+  "nodes_down": [],
+  // Where a medical helicopter lands, for the crewed-aircraft challenge. Approximate.
+  "helipad": {"name": "University Hospital helipad", "lon": -83.7290, "lat": 42.2838},
+  "challenges": []
+}

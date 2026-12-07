@@ -62,12 +62,22 @@ class FakeWorld:
     def get_surface_elevation_at_point(self, x, y):
         return (FakeDrone.spawn or (0.0, 0.0, 0.0))[2] + 0.75
 
+    # The world's wind, as the real client sets it: one vector, kept here so a test can read
+    # what it was told. It moves nothing; FakeDrone.wind is the knob that does.
+    winds = []
+
+    def set_wind_velocity(self, v_x, v_y, v_z):
+        FakeWorld.winds.append((float(v_x), float(v_y), float(v_z)))
+        return True
+
 
 class FakeDrone:
     """A point that flies in straight lines, with knobs for the things that go wrong.
 
     wind      metres a second of drift added to every move, as (north, east)
     silent_at seconds after takeoff at which it stops reporting its position, or None
+    has_battery  whether it has a battery sensor called Battery; batteries_set is every
+              charge it was then told it has, by set_battery_remaining
     """
 
     RATE_HZ = 20.0
@@ -75,7 +85,7 @@ class FakeDrone:
     def __init__(self, client, world, name, start=(0.0, 0.0, 0.0)):
         self.client = client
         self.name = name
-        self.sensors = {}
+        self.sensors = {"Battery": {"battery": "battery"}} if FakeDrone.has_battery else {}
         self.robot_info = {"actual_pose": "pose", "collision_info": "collision",
                            "rotor_info": "rotor"}
         self.position = list(FakeDrone.spawn or start)
@@ -90,6 +100,12 @@ class FakeDrone:
     spawn = None
     wind = (0.0, 0.0)
     silent_at = None
+    has_battery = False
+    batteries_set = []
+
+    def set_battery_remaining(self, desired_battery_remaining):
+        FakeDrone.batteries_set.append(float(desired_battery_remaining))
+        return True
 
     # ---- the background loop that moves it and reports where it is ---------------------------
     def _ensure_running(self):
