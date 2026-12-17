@@ -2,6 +2,7 @@
 
     python dispatch_server.py                          # then open http://127.0.0.1:8765
     python dispatch_server.py --scenario dispatch/scenarios/kidney_calm_day.json --port 8800
+    python dispatch_server.py --api-url http://HOST:PORT/...     real aircraft beside the generated
 
 WHAT THIS IS FOR. A demonstration of the twin as a dispatcher's tool: one page with a map of the
 route, the live picture around it (road traffic, ADS-B, Remote ID, the observation nodes), the
@@ -12,7 +13,8 @@ conditions can be added on purpose, and the drone's trip can then be flown in th
 WHAT IS REAL AND WHAT IS A STAND-IN. The map, the landscape, the road route and the flight in the
 simulator are real. The wind forecast, the road congestion, the traffic, the observation nodes
 and the vehicles' figures are stand-ins made by the dispatch package, and every one is labelled
-on the page. See DISPATCH_DEMO.md.
+on the page. With --api-url, real aircraft from that ADS-B receiver or service are shown as well,
+marked live. See DISPATCH_DEMO.md.
 
 HOW IT IS PUT TOGETHER. This file is only the web server: it holds the current scenario, asks
 the dispatch package for answers, and hands them to the page as JSON. It uses Python's own HTTP
@@ -155,7 +157,7 @@ class Flight:
 class Demo:
     """The current scenario and everything worked out from it."""
 
-    def __init__(self, scenario_path=None):
+    def __init__(self, scenario_path=None, api_url=None, accept_terms=False):
         from flightplan import Terrain
         self.lock = threading.RLock()
         self.base = Scenario.load(scenario_path)
@@ -169,6 +171,19 @@ class Demo:
         self.picture = None
         self.payload = None
         self.stopping = threading.Event()
+        # REAL AIRCRAFT, from a link. Their own feed with its own thread, never _traffic_loop:
+        # that one holds the lock while it asks, which is nothing for the generator and would
+        # freeze the page for as long as a slow receiver took to answer. Challenges and reset
+        # change what is generated and leave this alone. It writes no snapshot, because a flight
+        # started from the page writes the level's file itself.
+        self.live = None
+        if api_url:
+            from surveillance.sources.adsbx_api import AdsbxApiSource
+            source = AdsbxApiSource.from_url(api_url, self.box, accept_terms=accept_terms,
+                                             quiet=True)
+            source.open()
+            self.live = adsb.Feed(self.terrain, box=self.box, offset=self.datum, source=source)
+            self.live.start()
         self._restart_traffic()
         threading.Thread(target=self._traffic_loop, daemon=True).start()
 
@@ -195,11 +210,18 @@ class Demo:
         with self.lock:
             payload = self.payload or {"aircraft": [], "health": {"state": "starting"}}
             seen = self.scenario.nodes().observe(payload.get("aircraft") or [])
+        live = None
+        if self.live:
+            # The receiver heard it, so it is observed whatever the mocked nodes cover.
+            name = self.live.source_name
+            rows = [dict(a, observed=True, seen_by=[name], live=True) for a in self.live.now()]
+            seen = seen + rows
+            live = {"source": name, "count": len(rows), "health": self.live.status()}
         keep = ("icao24", "callsign", "lon", "lat", "altitude_m", "agl_m", "speed_ms",
                 "track_deg", "climb_ms", "class", "surveillance", "synthetic", "source",
-                "observed", "seen_by", "ids")
+                "observed", "seen_by", "ids", "live", "on_ground")
         return {"aircraft": [{k: a.get(k) for k in keep} for a in seen],
-                "health": payload.get("health"), "source": payload.get("source"),
+                "health": payload.get("health"), "source": payload.get("source"), "live": live,
                 "synthetic": True, "sim_time": payload.get("sim_time")}
 
     # ---- the page's whole state --------------------------------------------------------------
@@ -228,12 +250,17 @@ class Demo:
                 sites[key] = dict(source.at(float(place["lon"]), float(place["lat"]), 10.0).as_dict(),
                                   name=place.get("name"))
             tracks = list(self.picture.tracks) if self.picture else []
+            if self.live:
+                # Not those on the ground: the route starts at an airport, and a parked aircraft
+                # is not traffic in its way.
+                tracks += [a for a in self.live.live_aircraft() if not a.on_ground]
             return {
                 "scenario": {"name": s.name, "file": os.path.basename(self.base.path),
                              "request": s.request, "policy": s.policy,
                              "drone": s.data["drone"], "ambulance": s.data["ambulance"],
                              "challenges": s.challenges, "synthetic": True},
                 "scenarios": self.scenarios(),
+                "live": self.live.source_name if self.live else None,
                 "catalog": challenges.CATALOG,
                 "route": {"waypoints": [{"name": w.name, "lon": w.lon, "lat": w.lat,
                                          "height": w.height, "speed": w.speed}
@@ -417,8 +444,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--scenario", help="a scenario file (default: the windy-day kidney delivery)")
     ap.add_argument("--port", type=int, default=8765)
+    adsb.add_api_url_arguments(ap)
     args = ap.parse_args(argv)
-    Handler.demo = Demo(args.scenario)
+    try:
+        Handler.demo = Demo(args.scenario, args.api_url, args.accept_terms)
+    except ValueError as e:
+        sys.exit(str(e))
+    if Handler.demo.live:
+        print(Handler.demo.live.source.notice(), flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print("dispatcher dashboard: http://127.0.0.1:%d   (%s; Ctrl-C to stop)"
           % (args.port, Handler.demo.scenario.name), flush=True)
@@ -428,6 +461,8 @@ def main(argv=None):
         pass
     finally:
         Handler.demo.stopping.set()
+        if Handler.demo.live:
+            Handler.demo.live.stop()
         Handler.demo.flight.stop()
         server.server_close()
 

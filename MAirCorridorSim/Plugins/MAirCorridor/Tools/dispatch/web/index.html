@@ -11,7 +11,7 @@
 <header>
   <div class="brand">M-Air Digital Twin <span>Dispatch</span></div>
   <label class="pick">Scenario <select id="scenario"></select></label>
-  <div class="demo-note" title="The wind forecast, road congestion, traffic, observation nodes and vehicle figures are stand-ins made for this demonstration.">Demonstration: mocked data sources</div>
+  <div class="demo-note" id="demo-note" title="The wind forecast, road congestion, traffic, observation nodes and vehicle figures are stand-ins made for this demonstration.">Demonstration: mocked data sources</div>
 </header>
 <main>
   <div id="map"></div>
@@ -81,7 +81,7 @@
       <div id="flight" class="flight small"></div>
       <pre id="flight-log" class="log" hidden></pre>
     </section>
-    <footer class="small">Map data &copy; OpenStreetMap contributors. Every aircraft shown is generated; none exists.</footer>
+    <footer class="small">Map data &copy; OpenStreetMap contributors. <span id="traffic-note">Every aircraft shown is generated; none exists.</span></footer>
   </aside>
 </main>
 <div id="tip" class="tip" hidden></div>

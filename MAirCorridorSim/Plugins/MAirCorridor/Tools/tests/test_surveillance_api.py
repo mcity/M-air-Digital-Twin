@@ -17,6 +17,9 @@ last part a small server on 127.0.0.1. Every aircraft is invented. It checks:
                        waiting; a good answer clears it all
   health               a refusal is "degraded" with the reason, then "stale", never an empty
                        sky; the last good aircraft are kept
+  by its link          a link is the user's own receiver: no terms, every second, a short wait
+                       after a failure; a public service known by name still needs its terms,
+                       and https; a frozen receiver is a failure
   the real thing       the same over HTTP to a server on this computer, and adsb.py --source api
                        from the command line (that part needs the landscape plan)
 """
@@ -35,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from surveillance_checks import (BOX, TOOLS, Checks, FakeProvider, FlatTerrain,      # noqa: E402
-                                 adsbx_message, adsbx_row)
+                                 adsbx_message, adsbx_row, receiver_message)
 
 import adsb                                                                  # noqa: E402
 from surveillance.clock import ManualClock                                   # noqa: E402
@@ -237,6 +240,68 @@ def run():
           payload["health"]["state"] == "down" and "503" in payload["health"]["reason"],
           payload["health"])
 
+    # ---- by its link ---------------------------------------------------------------------------
+    services = [h for h in ("api.airplanes.live", "AIRPLANES.LIVE", "api.adsb.lol.", "10.0.0.1",
+                            "141.0.0.1", "notadsb.lol", "adsb.lol.example", "localhost", "")
+                if adsbx_api.is_public_service(h)]
+    check("what counts as a public service",
+          services == ["api.airplanes.live", "AIRPLANES.LIVE", "api.adsb.lol."], services)
+
+    link = "http://192.168.1.5:8080/re-api/?circle=42.3,-83.7,60"
+    state = {"now": NOW, "status": 200}
+
+    def receiver(url, headers, timeout):
+        state["url"] = url
+        return state["status"], {}, json.dumps(receiver_message(state["now"], ROWS)).encode()
+
+    own = AdsbxApiSource.from_url(link, BOX, fetch=receiver)
+    report = own.open().poll(NOW)
+    check("a receiver is asked by its link, as given, with no terms",
+          state["url"] == link and own.interval == 1.0 and own.warnings == []
+          and len(report.tracks) == 2 and report.server_time == NOW,
+          (state.get("url"), own.warnings, report.error))
+    check("and is not called a third party",
+          "third" not in own.notice() + json.dumps(own.describe()), own.describe())
+    for step in range(1, 15):
+        report = own.poll(NOW + step)
+    check("a time that has not moved for a moment is let be", report.error is None)
+    report = own.poll(NOW + 17)
+    check("a receiver that has frozen is a failure",
+          report.tracks is None and "not changed" in report.error, report.error)
+    state["now"] = NOW + 30
+    report = own.poll(NOW + 30)
+    check("and good again when it moves", report.error is None and len(report.tracks) == 2)
+    state["status"], t, waits = 503, NOW + 31, []
+    for _ in range(4):
+        report = own.poll(t)
+        waits.append(report.wait)
+        t += report.wait
+    check("a receiver of one's own is tried again soon", waits == [5.0, 10.0, 15.0, 15.0],
+          waits)
+
+    def by_link(url, **kw):
+        try:
+            return AdsbxApiSource.from_url(url, BOX, fetch=receiver, **kw).open()
+        except ValueError as e:
+            return str(e)
+    for mine in ("http://public.example/data", "https://8.8.8.8:8042/"):
+        got = by_link(mine)
+        check("a public address is taken as a receiver: %s" % mine,
+              isinstance(got, AdsbxApiSource) and got.own, got)
+    said = by_link("https://api.airplanes.live/data")
+    check("a public service needs its terms", isinstance(said, str)
+          and "--accept-terms" in said and "api.airplanes.live" in said, said)
+    far = by_link("https://api.airplanes.live/data", accept_terms=True)
+    check("with them it is used, as a third party's", isinstance(far, AdsbxApiSource)
+          and not far.own and far.interval == 2.0 and "third-party" in json.dumps(far.describe()))
+    said = by_link("http://api.airplanes.live/data", accept_terms=True)
+    check("but not over plain http", isinstance(said, str) and "https" in said, said)
+    for bad in ("", "receiver.example/data", "ftp://10.0.0.1/x", "http://me:pw@10.0.0.1/x",
+                "http://localhost@public.example/x"):
+        said = by_link(bad)
+        check("refused: %r" % bad, isinstance(said, str) and "pw" not in said.replace(
+            "password", ""), said)
+
     # ---- over real HTTP, to this computer only ------------------------------------------------
     script = [200, 429, 200, 200, 200, 200]
     seen = []
@@ -291,6 +356,21 @@ def run():
                     [sys.executable, os.path.join(TOOLS, "adsb.py"), "--source", "api",
                      "--api-config", path, "--altitude-offset", "34"] + list(more),
                     capture_output=True, text=True, timeout=120, env=env)
+
+            # By link, with nothing in a file, into the file the level reads.
+            level = os.path.join(folder, "maircorridor_traffic.json")
+            done = subprocess.run(
+                [sys.executable, os.path.join(TOOLS, "adsb.py"), "--once", "--altitude-offset",
+                 "34", "--snapshot", "--api-url",
+                 "http://127.0.0.1:%d/data/aircraft.json" % server.server_port],
+                capture_output=True, text=True, timeout=120,
+                env=dict(os.environ, PYTHONUNBUFFERED="1", TMPDIR=folder, TEMP=folder, TMP=folder))
+            written = json.load(io.open(level, encoding="utf-8")) if os.path.isfile(level) else {}
+            check("--api-url alone is enough, and --snapshot alone is the level's file",
+                  done.returncode == 0 and "TEST01" in done.stdout
+                  and written.get("source") == adsbx_api.RECEIVER_NAME
+                  and len(written.get("aircraft", [])) == 2 and not written["synthetic"]
+                  and "accepted" not in done.stdout, (done.stdout[-300:], done.stderr[-300:]))
 
             before = len(seen)
             done = command(dict(local, accept_terms=False), "--once")

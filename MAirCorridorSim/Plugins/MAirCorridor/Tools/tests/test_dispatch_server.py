@@ -8,6 +8,8 @@
   traffic          each aircraft says whether a working observation node sees it
   the flight       is started as fly_mission.py with the scenario's conditions and traffic (a
                    dry run here), its files are written, and the lines it prints are understood
+  live aircraft    with a link, real aircraft are shown beside the generated ones and say so,
+                   reach the advisor, survive a reset, and a slow receiver never holds up the page
   over HTTP        the page and the API are served on this machine, a request from another
                    site's page is refused, and a path cannot climb out of the web folder
 
@@ -25,7 +27,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
-from surveillance_checks import Checks                                      # noqa: E402
+from surveillance_checks import Checks, adsbx_row, receiver_message                                      # noqa: E402
 
 from flightplan import DEFAULT_PLAN                                         # noqa: E402
 
@@ -151,7 +153,81 @@ def run():
     finally:
         demo.stopping.set()
         demo.flight.stop()
+    live_aircraft(check, dispatch_server, demo)
     return check.done()
+
+
+def live_aircraft(check, dispatch_server, plain):
+    """The same server with a receiver's link: a stand-in on this machine, every aircraft invented."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    check("with no link nothing is live", plain.live is None and plain.traffic()["live"] is None)
+    route = plain.scenario.mission().waypoints
+    mid = route[len(route) // 2]
+    slow = threading.Event()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if slow.is_set():
+                time.sleep(4.0)
+            # One low over the route, one parked beside it.
+            rows = [adsbx_row("a00001", mid.lon, mid.lat, alt_baro=1000, alt_geom=1000, gs=0.0),
+                    adsbx_row("a00002", mid.lon, mid.lat, alt_baro="ground", alt_geom=700, gs=0.0)]
+            body = json.dumps(receiver_message(time.time(), rows)).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    demo = dispatch_server.Demo(api_url="http://127.0.0.1:%d/aircraft.json" % server.server_port)
+    try:
+        def wait_for_both():
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                got = demo.traffic()
+                real = [a for a in got["aircraft"] if a["live"]]
+                if len(real) == 2 and len(got["aircraft"]) > 2:
+                    break
+                time.sleep(0.5)
+            return got, real
+        got, real = wait_for_both()
+        check("live aircraft are beside the generated ones", len(real) == 2
+              and len(got["aircraft"]) > 2, len(got["aircraft"]))
+        check("each says which it is", all(not a["synthetic"] and a["observed"] for a in real)
+              and all(a["synthetic"] for a in got["aircraft"] if not a["live"]))
+        check("the live feed has its own health", got["live"]["health"]["state"] == "healthy"
+              and got["live"]["source"] == "local ADS-B receiver", got["live"])
+        found = {f["id"]: f for f in demo.state()["advisor"]}
+        check("the advisor is told of the one in the air and not the parked one",
+              "traffic_a00001" in found and "live ADS-B" in found["traffic_a00001"]["text"]
+              and "traffic_a00002" not in found, sorted(found))
+        feed = demo.live
+        demo.reset()
+        check("reset leaves the live feed running", demo.live is feed and feed.running
+              and len(wait_for_both()[1]) == 2)
+        slow.set()
+        time.sleep(1.5)
+        began = time.time()
+        demo.traffic()
+        took = time.time() - began
+        check("a slow receiver does not hold up the page", took < 1.0, "%.2f s" % took)
+        try:
+            dispatch_server.Demo(api_url="https://api.airplanes.live/data")
+            check("a public service needs its terms", False)
+        except ValueError as e:
+            check("a public service needs its terms", "--accept-terms" in str(e))
+    finally:
+        demo.stopping.set()
+        demo.live.stop()
+        server.shutdown()
+        server.server_close()
 
 
 def test_dispatch_server():

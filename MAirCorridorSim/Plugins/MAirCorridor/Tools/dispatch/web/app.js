@@ -17,7 +17,8 @@ const SEVERITY = { warning: { icon: "!", word: "Warning" }, caution: { icon: "â–
 
 let state = null;
 let traffic = { aircraft: [] };
-const show = { road: true, adsb: true, rid: true, nodes: true, route: true };
+const show = { road: true, live: true, adsb: true, rid: true, nodes: true, route: true };
+const LIVE = "#c2186b";               // real aircraft, so never the generated ones' black
 const play = { on: false, t: 0, last: 0 };
 
 // ---- the map ---------------------------------------------------------------------------------
@@ -111,14 +112,14 @@ function drawStatic() {
 function drawTraffic() {
   layer.traffic.clearLayers();
   const labelled = [];
-  let adsb = 0, rid = 0, hidden = 0;
+  let adsb = 0, rid = 0, live = 0, hidden = 0;
   for (const a of traffic.aircraft || []) {
     if (a.lat == null || a.class === "vehicle") continue;
     const isRid = String(a.surveillance || "").startsWith("rid");
-    if (isRid) rid++; else adsb++;
+    if (a.live) live++; else if (isRid) rid++; else adsb++;
     if (!a.observed) hidden++;
-    if ((isRid && !show.rid) || (!isRid && !show.adsb)) continue;
-    const color = isRid ? "#00866c" : "#191919";
+    if (!show[a.live ? "live" : isRid ? "rid" : "adsb"]) continue;
+    const color = a.live ? LIVE : isRid ? "#00866c" : "#191919";
     const shape = isRid
       ? '<circle cx="11" cy="11" r="5" fill="' + (a.observed ? color : "none") + '" stroke="' + color + '" stroke-width="2"' +
         (a.observed ? "" : ' stroke-dasharray="2 2"') + "/>"
@@ -131,10 +132,10 @@ function drawTraffic() {
     const at = map.latLngToContainerPoint([a.lat, a.lon]);
     const clear = !labelled.some(p => Math.abs(p.x - at.x) < 90 && Math.abs(p.y - at.y) < 16);
     if (clear) labelled.push(at);
-    const label = clear ? '<div class="ac-label">' + esc(short) + (a.observed ? "" : " (not observed)") + "</div>" : "";
+    const label = clear ? '<div class="ac-label">' + esc(short) + (a.live ? " (live)" : "") + (a.observed ? "" : " (not observed)") + "</div>" : "";
     L.marker([a.lat, a.lon], { icon: L.divIcon({ className: "ac", iconSize: [22, 22], iconAnchor: [11, 11],
       html: "<svg viewBox='0 0 22 22'>" + shape + "</svg>" + label }) })
-      .bindTooltip(esc(name) + " (sim)<br>" + (isRid ? "Remote ID" : "ADS-B") + ", " + esc(a.class) +
+      .bindTooltip(esc(name) + (a.live ? " (live)" : " (sim)") + "<br>" + (isRid ? "Remote ID" : "ADS-B") + ", " + esc(a.class) +
         "<br>" + (a.agl_m == null ? "" : Math.round(a.agl_m) + " m above ground, ") + Math.round(a.speed_ms || 0) + " m/s" +
         "<br>" + (a.observed ? "seen by " + esc((a.seen_by || []).join(", ")) : "<b>no working node sees this</b>"),
         { direction: "top", offset: [0, -8] })
@@ -142,8 +143,14 @@ function drawTraffic() {
   }
   $("count-adsb").textContent = adsb;
   $("count-rid").textContent = rid;
+  if ($("count-live")) $("count-live").textContent = live;
   const h = traffic.health || {};
-  $("feed").textContent = "Traffic: generated (" + (traffic.source || "mock") + "), feed " + (h.state || "starting") +
+  const real = traffic.live, rh = (real && real.health) || {};
+  // The live feed first, and its reason whenever it is not healthy: a feed that has stopped must
+  // not read as a clear sky.
+  $("feed").textContent = (real ? "Live: " + real.source + ", feed " + (rh.state || "starting") +
+    (rh.state && rh.state !== "healthy" ? " (" + rh.reason + ")" : "") + ". " : "") +
+    "Traffic: generated (" + (traffic.source || "mock") + "), feed " + (h.state || "starting") +
     (hidden ? ". " + hidden + " not observed by any working node (drawn hollow)." : ".");
 }
 
@@ -161,11 +168,18 @@ function drawRequest() {
 function drawLayers() {
   const rows = [
     ["road", "Road traffic", "mock", '<span class="swatch" style="background:#f18a59"></span>', ""],
+    ...(state.live ? [["live", "ADS-B aircraft", "live", '<span style="color:' + LIVE + '">&#9650;</span>',
+      '<span class="count" id="count-live">0</span>']] : []),
     ["adsb", "ADS-B aircraft", "generated", "&#9650;", '<span class="count" id="count-adsb">0</span>'],
     ["rid", "Remote ID drones", "generated", "&#9679;", '<span class="count" id="count-rid">0</span>'],
     ["nodes", "Observation nodes", "mock", '<span class="swatch" style="background:#6a4ce2"></span>',
      '<span class="count">' + state.nodes.list.filter((n) => n.up).length + " of " + state.nodes.list.length + " up</span>"],
     ["route", "Drone route", "", '<span class="swatch" style="background:var(--drone)"></span>', ""]];
+  if (state.live) {
+    $("traffic-note").textContent = "Aircraft marked (live) are real, from " + state.live + "; every other one is generated.";
+    $("demo-note").textContent = "Demonstration: mocked data sources, live ADS-B";
+    $("demo-note").title = "Aircraft marked (live) are real. The wind forecast, road congestion, other traffic, observation nodes and vehicle figures are stand-ins made for this demonstration.";
+  }
   $("layers").innerHTML = rows.map(([key, name, tag, mark, extra]) =>
     '<label><input type="checkbox" data-layer="' + key + '"' + (show[key] ? " checked" : "") + "> " + mark + " " + name +
     (tag ? ' <span class="tag">' + tag + "</span>" : "") + extra + "</label>").join("");
