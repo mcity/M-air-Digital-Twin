@@ -23,7 +23,8 @@ namespace
     /** Unix seconds, to compare against the "fetched" field the tool writes. */
     double UnixNow()
     {
-        return static_cast<double>(FDateTime::UtcNow().ToUnixTimestamp());
+        // With the fraction: ToUnixTimestamp() drops it, and a jet covers 200 m in a second.
+        return (FDateTime::UtcNow() - FDateTime(1970, 1, 1)).GetTotalSeconds();
     }
 
     float JsonNumber(const TSharedPtr<FJsonObject>& Obj, const TCHAR* Field, float Fallback = 0.f)
@@ -188,7 +189,10 @@ bool AMAirTrafficActor::ReadSnapshotIfChanged()
 
 void AMAirTrafficActor::ApplySnapshot(const TSharedPtr<FJsonObject>& Root)
 {
-    SnapshotFetchedUnix = JsonNumber(Root, TEXT("fetched"), static_cast<float>(UnixNow()));
+    // A DOUBLE, never JsonNumber's float. Seconds since 1970 in a float are rounded to the nearest
+    // 128, which made a fresh snapshot look up to a minute old and flew everything on by as much.
+    SnapshotFetchedUnix = UnixNow();
+    Root->TryGetNumberField(TEXT("fetched"), SnapshotFetchedUnix);
     const double Behind = FMath::Max(0.0, UnixNow() - SnapshotFetchedUnix);
 
     const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
@@ -341,10 +345,10 @@ void AMAirTrafficActor::MoveEverything(float DeltaSeconds)
             FRotator Facing(0.f, One.Yaw, 0.f);
             if (bHaveViewer)
             {
+                // Text reads correctly from its own +X side, so +X points at the viewer.
                 Facing = (Viewer - LabelAt).Rotation();
                 Facing.Pitch = 0.f;
                 Facing.Roll = 0.f;
-                Facing.Yaw += 180.f;        // text faces its own -X, so turn it around
             }
             One.Label->SetWorldLocationAndRotation(LabelAt, Facing);
             One.Label->SetVisibility(true);

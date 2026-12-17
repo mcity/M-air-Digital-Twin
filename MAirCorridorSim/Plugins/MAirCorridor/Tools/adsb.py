@@ -9,6 +9,8 @@
                                                   generated traffic, no network (SURVEILLANCE.md)
     py -3.10 adsb.py --watch --source api         an ADS-B API you have chosen and configured
     py -3.10 adsb.py --watch --source api,mock --scenario ...     live and generated together
+    py -3.10 adsb.py --watch --snapshot --api-url http://HOST:PORT/...    a receiver of your own,
+                                                  by its link, into the file the level reads
     py -3.10 adsb.py --check-credentials          try every credential, print none of them
 
 WHAT THIS IS FOR. A flight planned over M-City shares the sky with real traffic: Detroit Metro is
@@ -231,6 +233,8 @@ class FeedHealth:
             waited = now - self.started
             if waited <= grace and self.failures < 3:
                 state, why = "starting", "waiting for the first report"
+                if self.last_error:
+                    why += ": " + self.last_error
             else:
                 state, why = "down", "no report has ever arrived: %s" % (self.last_error or
                                                                          "no answer")
@@ -1466,14 +1470,16 @@ def main():
     ap = argparse.ArgumentParser(description="Real aircraft overhead, in this landscape's frame.")
     ap.add_argument("--once", action="store_true", help="one look, printed as a table")
     ap.add_argument("--watch", action="store_true", help="keep looking until stopped")
-    ap.add_argument("--source", default="opensky",
-                    help="where the traffic comes from: opensky (the default), mock (the "
+    ap.add_argument("--source", default=None,
+                    help="where the traffic comes from: opensky (the default, or api when "
+                         "--api-url is given), mock (the "
                          "generator, which needs --scenario and no network) or api (an ADS-B "
                          "API you have chosen, which needs a configuration file). Several at "
                          "once with commas: api,mock")
     ap.add_argument("--api-config", metavar="FILE",
                     help="with --source api: the configuration that names the provider "
                          "(default: $MAIRCORRIDOR_ADSB_API, or adsb_api.json beside this file)")
+    add_api_url_arguments(ap)
     ap.add_argument("--scenario", help="with --source mock: the scenario file to generate from")
     ap.add_argument("--seed", type=int, default=None,
                     help="with --source mock: replaces the scenario's own seed. The same seed "
@@ -1483,7 +1489,9 @@ def main():
     ap.add_argument("--interval", type=float, default=None,
                     help="seconds between requests (OpenSky: default 20, since 4000 credits a "
                          "day is one every 21.6 s sustained; mock: default 1)")
-    ap.add_argument("--snapshot", help="a JSON file replaced on every update, for the simulator")
+    ap.add_argument("--snapshot", nargs="?", const=level_snapshot_path(), metavar="FILE",
+                    help="a JSON file replaced on every update, for the simulator. With no file "
+                         "named, the one the level reads: %s" % level_snapshot_path())
     ap.add_argument("--record", help="append every update to this file as JSON lines")
     ap.add_argument("--replay", help="read a recorded file instead of the network")
     ap.add_argument("--speed", type=float, default=1.0,
@@ -1512,6 +1520,8 @@ def main():
                          "read its remaining credits; costs a credit each")
     ap.add_argument("--quiet", action="store_true", help="only the machine readable output")
     args = ap.parse_args()
+    if args.source is None:
+        args.source = "api" if args.api_url else "opensky"
 
     terrain = Terrain(args.plan)
     box = tuple(args.box) if args.box else box_for(terrain, args.pad_km)
@@ -1521,6 +1531,8 @@ def main():
     speed = 1.0                    # how many seconds of the source's clock pass per real second
     sky = None                     # the OpenSky client, when OpenSky is one of the sources
     kinds = [k.strip().lower() for k in args.source.split(",") if k.strip()]
+    if args.api_url and "api" not in kinds:
+        sys.exit("--api-url is for --source api, and --source is %s" % args.source)
     unknown = sorted(set(kinds) - set(SOURCE_KINDS))
     if unknown or not kinds or len(set(kinds)) != len(kinds):
         sys.exit("--source is one or more of %s, each once, with commas between: not %r"
@@ -1595,7 +1607,8 @@ def main():
     if args.record:
         from surveillance.sinks.recorder import Recorder
         recorder = Recorder(args.record, source)
-        if "api" in kinds and not args.replay and not args.quiet:
+        if ("api" in kinds and not args.replay and not args.quiet
+                and "third-party" in json.dumps(source.describe())):
             print("note: recording what a third-party API sends. Keep %s on this computer; do "
                   "not publish it or put it in a repository." % args.record, flush=True)
     first = True
@@ -1644,6 +1657,8 @@ def main():
                     time.sleep(wait / speed)
             else:
                 time.sleep(wait)
+    except KeyboardInterrupt:
+        pass                                       # Ctrl-C is how a watch is meant to end
     finally:
         source.close()
         if recorder:
@@ -1653,19 +1668,37 @@ def main():
 SOURCE_KINDS = ("opensky", "mock", "api")
 
 
+def add_api_url_arguments(ap):
+    """The options that name a live feed by its link, the same in every tool that takes them."""
+    ap.add_argument("--api-url", metavar="URL",
+                    help="live ADS-B from this address, with no configuration file: a readsb "
+                         "receiver or any service that answers in that format. Put it in quotes. "
+                         "{lat}, {lon} and {radius_nm} are filled in if it has them")
+    ap.add_argument("--accept-terms", action="store_true",
+                    help="with --api-url, for a public service such as airplanes.live: you have "
+                         "read its terms and accept them. Not needed for your own receiver")
+
+
 def api_source(args, box, interval=None):
-    """The ADS-B API source the user has configured, with its terms shown and accepted, or an
-    exit that says what is missing. Nothing is asked of the provider here."""
+    """The ADS-B API source the user has named or configured, with its terms shown and accepted,
+    or an exit that says what is missing. Nothing is asked of the provider here."""
     from surveillance.sources.adsbx_api import AdsbxApiSource, find_config
-    path = find_config(args.api_config)
+    path = "--api-url" if args.api_url else find_config(args.api_config)
     try:
-        source = AdsbxApiSource.from_file(path, box=box, interval=interval, quiet=args.quiet)
+        if args.api_url:
+            source = AdsbxApiSource.from_url(
+                args.api_url, box, accept_terms=args.accept_terms, interval=interval,
+                quiet=args.quiet)
+        else:
+            source = AdsbxApiSource.from_file(path, box=box, interval=interval,
+                                              quiet=args.quiet)
         source.open()
     except ValueError as e:                        # includes the terms not being accepted yet
         sys.exit("%s\n(configuration: %s)" % (e, path))
     if not args.quiet:
         print(source.notice())
-        print("You have accepted %s's terms in %s." % (source.provider, path))
+        if not source.own:
+            print("You have accepted %s's terms (%s)." % (source.provider, path))
         for warning in source.warnings:
             print("note: %s" % warning)
     return source

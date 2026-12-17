@@ -2,6 +2,7 @@
 
     py -3.10 flightplan_ui.py
     py -3.10 flightplan_ui.py missions/patrol.json
+    py -3.10 flightplan_ui.py --api-url http://HOST:PORT/...     with live ADS-B from that link
 
 Click the map to place waypoints, drag one to move it, give each a name, a height and a speed, then
 press Fly. The drone takes off, flies them in order and lands.
@@ -15,6 +16,7 @@ IT DOES NOT FLY THE DRONE ITSELF. Pressing Fly runs fly_mission.py, the same com
 and streams its output here. The mission on disk is the whole truth: anything flown from this window
 can be flown again from a terminal, or on a schedule, with no window at all.
 """
+import argparse
 import json
 import os
 import queue
@@ -53,8 +55,10 @@ MISSIONS = os.path.join(HERE, "missions")
 
 
 class App(tk.Tk):
-    def __init__(self, mission_path=None):
+    def __init__(self, mission_path=None, api_url=None, accept_terms=False):
         super().__init__()
+        # What was agreed to on the command line was agreed for that address and no other.
+        self.api_agreed = {api_url: {"accept_terms": accept_terms}}
         self.title("MCity Digital Air Command - Flight planner")
         # Tall enough to show every panel without scrolling where the screen allows it.
         fit_to_screen(self, 1360, 1340, 1120, 640)
@@ -75,6 +79,12 @@ class App(tk.Tk):
             self._open(mission_path)
         else:
             self._refresh()
+        if api_url:
+            # Named on the command line, so it is wanted now: no need to find the switch.
+            self.traffic_url.set(api_url)
+            self.traffic_source.set(TRAFFIC_SOURCES[3])
+            self.traffic_on.set(True)
+            self.after(200, self._traffic_toggled)
         self.after(60, self._pump)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
@@ -268,6 +278,16 @@ class App(tk.Tk):
                    command=self._traffic_file_chosen).pack(side="right")
         self.traffic_scenario = os.path.join(HERE, "surveillance", "scenarios",
                                              "corridor_background.json")
+
+        # The link to a receiver or an API, for the two "ADS-B API" sources. Blank means the
+        # configuration file (SURVEILLANCE.md). Return in the box starts looking from it.
+        link = ttk.Frame(air)
+        link.pack(fill="x", pady=(4, 0))
+        ttk.Label(link, text="Link:", width=9, anchor="w").pack(side="left")
+        self.traffic_url = tk.StringVar(value="")
+        link_box = ttk.Entry(link, textvariable=self.traffic_url)
+        link_box.pack(side="left", fill="x", expand=True, padx=2)
+        link_box.bind("<Return>", lambda _e: self._traffic_link_entered())
 
         sep = ttk.Frame(air)
         sep.pack(fill="x", pady=(4, 0))
@@ -998,7 +1018,12 @@ class App(tk.Tk):
             # An API the user has configured. No provider is built in, and nothing is asked of
             # one until its terms are accepted in that file; the refusal says what to do.
             from surveillance.sources.adsbx_api import AdsbxApiSource
-            api = AdsbxApiSource.from_file(box=adsb.box_for(self.terrain), quiet=True)
+            box, url = adsb.box_for(self.terrain), self.traffic_url.get().strip()
+            if url:
+                api = AdsbxApiSource.from_url(url, box, quiet=True,
+                                              **self.api_agreed.get(url, {}))
+            else:
+                api = AdsbxApiSource.from_file(box=box, quiet=True)
             api.open()
             if chosen == TRAFFIC_SOURCES[3]:
                 return api, "asking %s every %.0f s" % (api.provider, api.interval)
@@ -1020,6 +1045,16 @@ class App(tk.Tk):
             from surveillance.sources.combined import CombinedSource
             return CombinedSource([api, source]), "asking %s, and %s" % (api.provider, where)
         return None, None
+
+    def _traffic_link_entered(self):
+        """Return in the Link box: look there now, whatever was chosen before."""
+        if self.traffic_source.get() not in TRAFFIC_SOURCES[3:5]:
+            self.traffic_source.set(TRAFFIC_SOURCES[3])
+        if not self.traffic_on.get():
+            self.traffic_on.set(True)
+            self._traffic_toggled()
+        else:
+            self._traffic_restart()
 
     def _traffic_restart(self):
         """The source changed: if traffic is showing, stop it and start it from the new one."""
@@ -1147,9 +1182,13 @@ class App(tk.Tk):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    app = App(args[0] if args else None)
-    if "--fly" in sys.argv:
+    ap = argparse.ArgumentParser(description="The flight planner.")
+    ap.add_argument("mission", nargs="?", help="a mission file to open")
+    ap.add_argument("--fly", action="store_true", help="take off as soon as the window is up")
+    adsb.add_api_url_arguments(ap)
+    args = ap.parse_args()
+    app = App(args.mission, api_url=args.api_url, accept_terms=args.accept_terms)
+    if args.fly:
         # Started to watch a flight rather than to draw one: take off as soon as the window is up.
         app.after(400, lambda: app._fly(False))
     app.mainloop()

@@ -22,7 +22,7 @@ the real systems can replace them one at a time. Nothing here is advice for a re
 
 Every generated aircraft is marked synthetic and has an identifier beginning `SIM`. Nothing is
 transmitted, and no outside service is contacted except OpenStreetMap's tile server for the map
-background (through the planner's tile cache).
+background (through the planner's tile cache) and the ADS-B link, if you give one.
 
 ## Run it
 
@@ -31,10 +31,16 @@ From the workspace folder:
 ```bash
 ./run_dispatch_demo.sh                                # then open http://127.0.0.1:8765
 ./run_dispatch_demo.sh --scenario kidney_calm_day.json
+./run_dispatch_demo.sh --api-url "http://HOST:PORT/..."    # real aircraft too, from an ADS-B receiver
 ```
 
 Or from this folder: `python dispatch_server.py` (with `MAIRCORRIDOR_ASSETS` set if the assets are
 not beside the project). The page is served to this machine only.
+
+With `--api-url` real aircraft are drawn beside the generated ones, in their own colour and marked
+`(live)`. The advisor warns about them too, except those on the ground. They are on the page only: a
+flight started from it shows the generated traffic in the level. What the link may be is in
+[`SURVEILLANCE.md`](SURVEILLANCE.md), "A receiver of your own, by its link".
 
 The answer without the page:
 

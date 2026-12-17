@@ -1,7 +1,7 @@
 """adsbx_api.py - live ADS-B from an API the user has chosen, in the ADSBx v2 format.
 
-    Used by adsb.py (--source api) and the planner; not run on its own.
-    The guide is SURVEILLANCE.md, "Live traffic from an ADS-B API".
+    Used by adsb.py (--source api, --api-url), the planner and the dispatcher's dashboard; not
+    run on its own. The guide is SURVEILLANCE.md, "Live traffic from an ADS-B API".
 
 WHAT THIS IS FOR. Several services answer the same question in the same format: "what is within
 so many nautical miles of this point", as an ADS-B Exchange v2 message. airplanes.live is the one
@@ -35,6 +35,21 @@ their own, and says in that file that they have read that provider's terms:
 The file is found from --api-config, or the MAIRCORRIDOR_ADSB_API environment variable, or
 adsb_api.json beside adsb.py. surveillance/adsb_api.sample.jsonc is a copy to start from.
 
+OR BY LINK, FOR A RECEIVER OF YOUR OWN. from_url() takes the whole address, as --api-url does,
+with no file. readsb answers in this same format, so your own receiver is asked exactly as a
+provider is. A link is taken to be your own receiver, wherever it is: there is nobody's terms to
+accept, it is asked every second, and after a failure it is tried again within fifteen seconds.
+The exception is a link to a public service this knows by name (PUBLIC_SERVICES): that one's
+terms have to be accepted as above. The list is a reminder, not a lock. Whoever runs this is
+responsible for the link they give it.
+
+PLAIN HTTP is taken for a receiver given by its link, and for this computer. A provider has to be
+asked over https, because anyone on the way could read or change the answer, or read a key.
+
+A RECEIVER THAT HAS FROZEN. Each position is dated by how old the message says it is, so a file
+that has stopped being rewritten would look fresh for ever. The message carries its own time, and
+when that has not moved for fifteen seconds the answer is treated as a failure.
+
 WHEN THE PROVIDER SAYS NO. A free service owes nobody an answer, and may limit, refuse or stop.
 So after a refusal this waits, and waits longer after each one in a row: twice as long each
 time, up to five minutes, or as long as the provider's own Retry-After asks. "Too many requests"
@@ -59,6 +74,7 @@ import math
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -77,7 +93,14 @@ BACKOFF_CEILING_S = 300.0
 RETRY_AFTER_CEILING_S = 3600.0
 NM = 1852.0
 USER_AGENT = "MAirCorridor-surveillance"
-LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+RECEIVER_NAME = "local ADS-B receiver"
+RECEIVER_INTERVAL_S = 1.0
+RECEIVER_CEILING_S = 15.0         # the longest wait after a failure, for a receiver of one's own
+FROZEN_AFTER_S = 15.0
+# Services with terms of their own, by domain: a link to one is not a receiver of one's own.
+PUBLIC_SERVICES = ("airplanes.live", "adsb.lol", "adsb.fi", "adsb.one", "adsbexchange.com",
+                   "rapidapi.com", "theairtraffic.com", "opensky-network.org",
+                   "flightaware.com", "flightradar24.com")
 KEYS = ("provider_name", "url_template", "accept_terms", "poll_interval_s", "rate_limit_s",
         "radius_nm", "max_radius_nm", "lat", "lon", "timeout_s", "headers")
 
@@ -115,6 +138,24 @@ def shown(url):
     return url.split("?", 1)[0]
 
 
+def is_public_service(host):
+    """True for a service in PUBLIC_SERVICES, or any name under it."""
+    host = (host or "").lower().rstrip(".")
+    return any(host == name or host.endswith("." + name) for name in PUBLIC_SERVICES)
+
+
+def host_of(url):
+    """The host in an address. Raises ValueError when there is none, or a password is in it."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("the address has a user name or password in it: take it out, nothing "
+                         "secret goes there")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("not a web address: %s. It should begin http:// or https://"
+                         % (shown(url) or "(blank)"))
+    return parts.hostname
+
+
 def fetch(url, headers, timeout):
     """(status, response headers, body) for one GET. The one place the network is touched."""
     request = urllib.request.Request(url, headers=headers)
@@ -128,11 +169,13 @@ def fetch(url, headers, timeout):
 class AdsbxApiSource(Source):
     kind = "adsb-api"
 
-    def __init__(self, config, box, interval=None, fetch=fetch, quiet=False):
+    def __init__(self, config, box, interval=None, fetch=fetch, quiet=False, own=False):
         self.config = dict(config)
         self.box = tuple(box)
         self.fetch = fetch
         self.quiet = quiet
+        self.own = bool(own)          # a receiver of the user's, not a third party's service
+        self.ceiling = RECEIVER_CEILING_S if self.own else BACKOFF_CEILING_S
         self.warnings = []
         self.provider = str(config.get("provider_name") or "").strip()
         self.template = str(config.get("url_template") or "").strip()
@@ -165,7 +208,7 @@ class AdsbxApiSource(Source):
             self.warnings.append("a radius of %.0f NM is more than %s allows; using %.0f NM"
                                  % (radius, self.provider, limit))
             radius = limit
-        if radius < reach - 1.0:
+        if radius < reach - 1.0 and "{radius_nm}" in self.template:
             self.warnings.append("a radius of %.0f NM does not reach the corners of the box "
                                  "being watched (%.0f NM away)" % (radius, reach))
         self.radius = radius
@@ -175,11 +218,11 @@ class AdsbxApiSource(Source):
         except (KeyError, IndexError, ValueError) as e:
             raise ValueError("url_template may hold {lat}, {lon} and {radius_nm} and nothing "
                              "else in braces: %s" % e)
-        host = self.url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0].lower()
-        if not (self.url.startswith("https://")
-                or (self.url.startswith("http://") and host in LOCAL_HOSTS)):
-            raise ValueError("url_template must begin https:// (plain http only to this "
-                             "computer): %s" % shown(self.url))
+        host = host_of(self.url)
+        if (not self.own and not self.url.lower().startswith("https://")
+                and host not in ("localhost", "127.0.0.1", "::1")):
+            raise ValueError("use https for %s, not plain http: anyone on the way could read or "
+                             "change it. A receiver of your own can be given as --api-url" % host)
         self.header_spec = config.get("headers") or {}
         if not isinstance(self.header_spec, dict):
             raise ValueError("adsb.api.headers is an object of name: \"env:NAME\"")
@@ -195,15 +238,37 @@ class AdsbxApiSource(Source):
         self.last_error = None
         self.last_tracks = None
         self.last_server_time = None
+        self.server_moved = None      # when the message's own time was last seen to change
         self.skipped = 0              # aircraft in the last answer that could not be read
 
     @classmethod
     def from_file(cls, path=None, **kw):
         return cls(load_config(find_config(path)), **kw)
 
+    @classmethod
+    def from_url(cls, url, box, accept_terms=False, **kw):
+        """A source from its address alone, with no configuration file.
+
+        It is taken to be the user's own receiver, unless it is a public service known by name:
+        then accept_terms has to be said for it."""
+        url = str(url or "").strip()
+        host = host_of(url)
+        config = {"url_template": url}
+        own = not is_public_service(host)
+        if own:
+            config.update(provider_name=RECEIVER_NAME, accept_terms=True, rate_limit_s=0.0,
+                          poll_interval_s=RECEIVER_INTERVAL_S, timeout_s=5.0)
+        else:
+            config.update(provider_name=host, accept_terms=bool(accept_terms))
+        return cls(config, box, own=own, **kw)
+
     # ---- the terms ---------------------------------------------------------------------------
     def notice(self):
         """What the user is told, and is agreeing to, before anything is asked."""
+        if self.own:
+            return ("Live traffic from the %s\n    at %s\n    every %.1f s\n"
+                    "Taken to be your own receiver. If it is somebody else's service, its terms "
+                    "apply." % (self.provider, shown(self.url), self.interval))
         return ("Live traffic will be asked of %s\n"
                 "    at %s\n"
                 "    every %.1f s, for %.0f NM around %.4f, %.4f.\n"
@@ -218,13 +283,14 @@ class AdsbxApiSource(Source):
         if not self.accepted:
             raise TermsNotAccepted(
                 self.notice() + "\nNothing has been asked. To go on, set \"accept_terms\": true "
-                "under adsb.api in your configuration file.")
+                "under adsb.api in your configuration file, or add --accept-terms to --api-url.")
         return self
 
     def describe(self):
         return {"source": self.name, "kind": self.kind, "synthetic": False,
                 "provider": self.provider, "url": shown(self.url),
-                "note": "received from a third-party API. Keep this file on this computer; "
+                "note": "real aircraft, from a link taken to be our own receiver" if self.own else
+                        "received from a third-party API. Keep this file on this computer; "
                         "do not publish or redistribute it"}
 
     # ---- one poll ----------------------------------------------------------------------------
@@ -271,6 +337,13 @@ class AdsbxApiSource(Source):
         except (ValueError, UnicodeDecodeError) as e:
             return self._refused(now, "%s did not answer in the ADSBx v2 format: %s"
                                  % (self.provider, e))
+        if server_time is not None:
+            if server_time != self.last_server_time or self.server_moved is None:
+                self.server_moved = now
+            elif now - self.server_moved > FROZEN_AFTER_S:
+                return self._refused(
+                    now, "%s is answering, but its data has not changed for %.0f s: the receiver "
+                    "behind it may have stopped" % (self.provider, now - self.server_moved))
         west, south, east, north = self.box
         tracks = [t for t in tracks if west <= t.lon <= east and south <= t.lat <= north]
         self.failures = 0
@@ -296,9 +369,9 @@ class AdsbxApiSource(Source):
     def _refused(self, now, why, headers=None, at_least=0.0):
         """Note a failure, work out how long to leave the provider alone, and report it."""
         self.failures += 1
-        wait = min(BACKOFF_CEILING_S,
-                   max(BACKOFF_FLOOR_S, self.interval) * 2.0 ** (self.failures - 1))
-        wait = max(wait, at_least)
+        wait = min(self.ceiling,
+                   max(BACKOFF_FLOOR_S, self.interval) * 2.0 ** min(self.failures - 1, 16))
+        wait = max(wait, min(at_least, self.ceiling))
         asked = _retry_after(headers)
         if asked is not None:
             wait = max(wait, min(asked, RETRY_AFTER_CEILING_S))

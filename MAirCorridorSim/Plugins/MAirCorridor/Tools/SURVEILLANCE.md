@@ -25,7 +25,8 @@ a recording (replay)     /
 | Replay of a recording, `/1` or `/2` | Built |
 | An ADS-B API in the ADSBx v2 format (airplanes.live is the example), with terms notice, health and backoff | Built; not yet run against a live provider |
 | Several sources in one picture (live and generated together) | Built |
-| Receivers: readsb, GDL90, Pierce YR1 Remote ID | Not yet (M4, needs access to the data) |
+| A readsb receiver of your own, by its link (`--api-url`), in the planner, the dispatcher and the level | Built |
+| Receivers: GDL90, Pierce YR1 Remote ID | Not yet (M4, needs access to the data) |
 | MAVLink, SBS, GDL90 and OpenDroneID output; simulator actors sensors can see | Not yet (M3) |
 
 ## Rules this layer keeps
@@ -80,7 +81,7 @@ In the planner: **Source**, *ADS-B API* or *ADS-B API + generated*. The readout 
 | Setting (under `adsb.api`) | Meaning | Default |
 | --- | --- | --- |
 | `provider_name` | Shown with the traffic, and written into each track's `source` | none: required |
-| `url_template` | `{lat}`, `{lon}` and `{radius_nm}` are filled in. `https` only | none: required |
+| `url_template` | `{lat}`, `{lon}` and `{radius_nm}` are filled in. `https`, or plain `http` to this computer | none: required |
 | `accept_terms` | Must be `true` before anything is asked | false |
 | `poll_interval_s` | Seconds between requests | 2 |
 | `rate_limit_s` | The provider's published least time between requests. A shorter interval is raised to it, with a note | 1 |
@@ -118,6 +119,40 @@ source keeps its own pace and its own health (`source_health` in each update). W
 others carry on, the picture is `degraded`, and the reason names the source. The same address
 from two sources is one aircraft, the newer position. Beside live traffic the generator runs on
 the computer's clock, so that run is not repeatable to the byte.
+
+## A receiver of your own, by its link
+
+A readsb receiver answers in the same format, so it needs no configuration file: give its link.
+
+```
+py -3.10 adsb.py --once --api-url "http://HOST:PORT/..."                  one look
+py -3.10 adsb.py --watch --snapshot --api-url "http://HOST:PORT/..."      into the level
+py -3.10 flightplan_ui.py --api-url "http://HOST:PORT/..."                the planner, and the level
+py -3.10 dispatch_server.py --api-url "http://HOST:PORT/..."              the dispatcher's page
+```
+
+`--snapshot` with no file named is the file the level reads. In the planner the link can also be
+typed into **Link** under *Traffic overhead*; blank means the configuration file. Keep the quotes:
+links hold `&` and `?`. The link is used as given, and `{lat}`, `{lon}` and `{radius_nm}` are filled
+in if it has them, so `"http://HOST:PORT/?circle={lat},{lon},{radius_nm}"` asks readsb's own API
+for the whole landscape.
+
+A link is taken to be your own receiver: asked every second, no terms to accept, plain `http` or
+`https`, and tried again within 15 seconds after a failure. A link to a public service the tools
+know by name (airplanes.live, adsb.lol and others, `PUBLIC_SERVICES` in
+`surveillance/sources/adsbx_api.py`) stops until `--accept-terms` says you have read its terms. The
+list is a reminder and not complete: if the link is somebody else's service, its terms still apply.
+
+**A receiver with a certificate of its own (self-signed).** Python refuses it until it is told to
+trust it. Save the certificate in a file and name it in `SSL_CERT_FILE`. The certificate has to list
+the address used in the link.
+
+If the receiver keeps answering but the time in its answer has not moved for 15 seconds, that is
+reported as a failure: otherwise a receiver that had stopped would look fresh for ever.
+
+**One writer at a time.** The level reads one file. Run either `adsb.py --snapshot` or the planner
+with its snapshot switched on, not both. A flight with `--traffic`, which the dispatcher's is, writes
+generated traffic there every second, so the level shows that and not the live aircraft.
 
 ## Generated traffic
 
@@ -282,8 +317,8 @@ provider and a server on 127.0.0.1. `test_fly_mission_traffic.py` and the comman
 - The planner's conflict check still compares where an aircraft is now with the whole route, with
   no time in it.
 - Barometric altitude is not corrected for the day's pressure.
-- The API source has been tested against a stand-in provider only. It has not yet been run
-  against airplanes.live or any other live service.
+- The API source and `--api-url` have been tested against stand-ins only, not yet against a live
+  receiver or service.
 - The level labels an aircraft with its call sign and height, not with the provider's name; the
   planner and the update say whose traffic it is.
 - Two sources reporting the same aircraft under different identifiers are not recognised as one.

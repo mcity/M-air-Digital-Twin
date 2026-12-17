@@ -73,6 +73,14 @@ def adsbx_message(now, rows):
             "ctime": int(now * 1000), "ptime": 0}
 
 
+def receiver_message(now, rows):
+    """A whole answer in the shape readsb's own API gives: "now" in seconds, the aircraft under
+    "aircraft", and on each one the distance and bearing from the point asked about."""
+    return {"now": round(now, 3), "resultCount": len(rows), "ptime": 0.03,
+            "aircraft": [dict(r, r_dst=4.0, r_dir=177.8, mlat=[], tisb=[], nav_modes=["tcas"],
+                              version=2, rssi=-21.4) for r in rows]}
+
+
 class FakeProvider:
     """Stands where the network would be: answers from a script, and counts what it was asked.
 

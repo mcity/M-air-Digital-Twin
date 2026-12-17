@@ -177,13 +177,15 @@ def advise(scenario, terrain, result=None, aircraft=None, datum=None, limits=Non
                 ids=[h["aircraft"].icao24 for h in drones]))
         for hit in near[:4]:
             craft = hit["aircraft"]
+            live = not getattr(craft, "synthetic", True)      # a real one, from a receiver
             rid = str(getattr(craft, "surveillance", "")).startswith("rid")
             crewed = adsb.CATEGORY_CLASS.get(craft.category) not in ("uav",)
             out.append(finding(
                 "traffic_%s" % craft.icao24, "warning" if crewed else "caution",
                 ("Crewed aircraft near the route" if crewed else "Drone near the route"),
                 "%s (%s) is %.0f m from the route and %+.0f m in height from it, near %s."
-                % (craft.callsign or craft.icao24, "Remote ID" if rid else "ADS-B",
+                % (craft.callsign or craft.icao24,
+                   ("live " if live else "") + ("Remote ID" if rid else "ADS-B"),
                    hit["horizontal_m"], hit["vertical_m"], hit["leg_name"]),
                 icao24=craft.icao24, callsign=craft.callsign, horizontal_m=hit["horizontal_m"],
                 vertical_m=hit["vertical_m"], synthetic=bool(getattr(craft, "synthetic", False))))
