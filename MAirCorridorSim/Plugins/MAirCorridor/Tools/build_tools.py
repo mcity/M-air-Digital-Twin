@@ -58,7 +58,7 @@ GEODATA_RELEASE = "Anchor"
 
 # The files the tools read beside themselves, copied into the release's Tools folder.
 DATA = ["level.json", "segmentation.json", "README.md"]
-DATA_DIRS = ["geofences", "examples"]
+DATA_DIRS = ["geofences", "examples", os.path.join("surveillance", "scenarios")]
 
 
 def tracked_tools():
@@ -209,7 +209,13 @@ def main():
             "pathex": [HERE, os.path.join(PLUGIN, "AirSim"), client_src, samples],
             "excludes": EXCLUDES,
             # Imported by name at run time, which the analysis cannot see.
-            "hidden": ["projectairsim", "keyboard_control"],
+            "hidden": ["projectairsim", "keyboard_control",
+                       # imported inside functions, by name, only when that source is chosen
+                       "surveillance.inflight", "surveillance.sources.mock",
+                       "surveillance.sources.opensky", "surveillance.sources.replay",
+                       "surveillance.sources.adsbx_v2", "surveillance.sources.adsbx_api",
+                       "surveillance.sources.combined",
+                       "surveillance.sinks.recorder", "surveillance.sinks.snapshot"],
         })
 
     built = os.path.join(work, "out")

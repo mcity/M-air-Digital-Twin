@@ -1,0 +1,15 @@
+// Circuit traffic at Ann Arbor Municipal and nothing else: three or four light aircraft flying
+// left-hand circuits. For looking at one kind of traffic on its own. All generated.
+{
+  "format": "maircorridor-scenario/1",
+  "name": "KARB pattern",
+  "seed": 11,
+  "warmup_s": 600,
+  "sites": {
+    "KARB": {"name": "Ann Arbor Municipal Airport", "lon": -83.7456, "lat": 42.2230,
+             "elevation_m": 256.0, "runway_true_deg": 57.0}
+  },
+  "background": [
+    {"type": "ga_pattern", "per_hour": 18, "site": "KARB"}
+  ]
+}

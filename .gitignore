@@ -27,3 +27,12 @@ DerivedDataCache/
 __pycache__/
 *.pyc
 *.log
+
+# Map tiles the flight planner downloads and keeps
+MAirCorridorSim/Plugins/MAirCorridor/Tools/.tilecache/
+
+# Your own choice of ADS-B API provider, and your acceptance of its terms
+MAirCorridorSim/Plugins/MAirCorridor/Tools/adsb_api.json
+
+# Files the dispatcher dashboard writes for a flight it starts
+MAirCorridorSim/Plugins/MAirCorridor/Tools/dispatch/.run/

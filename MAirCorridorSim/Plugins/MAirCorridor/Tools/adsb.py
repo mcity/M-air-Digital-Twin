@@ -5,6 +5,10 @@
     py -3.10 adsb.py --watch --snapshot traffic.json      and leave a file for Unreal to read
     py -3.10 adsb.py --watch --record traffic.jsonl       keep the history
     py -3.10 adsb.py --replay traffic.jsonl              play that history back, no network
+    py -3.10 adsb.py --watch --source mock --scenario surveillance/scenarios/corridor_background.json
+                                                  generated traffic, no network (SURVEILLANCE.md)
+    py -3.10 adsb.py --watch --source api         an ADS-B API you have chosen and configured
+    py -3.10 adsb.py --watch --source api,mock --scenario ...     live and generated together
     py -3.10 adsb.py --check-credentials          try every credential, print none of them
 
 WHAT THIS IS FOR. A flight planned over M-City shares the sky with real traffic: Detroit Metro is
@@ -31,9 +35,17 @@ position (geoid.py). Only when the model is not installed does a constant +34 st
 feed says so. Barometric altitude is pressure altitude, not an ellipsoidal height, so it is never
 geoid corrected; it is used only when there is no geometric one, and marked as such.
 
+MORE THAN ONE SOURCE. OpenSky was the only source this was written for. It is now one of several
+behind the same small interface (surveillance/source.py): a Source is polled, hands back tracks or
+says why it could not, and everything after that (keeping the last good picture, the health, the
+snapshot, the record) is the same code whichever source it was. The generated traffic, the
+replay of a recording and an ADS-B API in the ADSBx v2 format are sources too, and several can be
+shown at once (surveillance/sources/combined.py).
+
 WHAT IT NEVER DOES. It does not pretend an aircraft is somewhere it has not been reported. Every
-aircraft carries the age of its last position report, and one that has gone quiet for longer than
---forget seconds is dropped rather than flown onwards on faith.
+aircraft carries the age of its last POSITION report (which is not the age of its last message),
+and one that has gone quiet for longer than --forget seconds is dropped rather than flown onwards
+on faith. It never transmits anything: what it produces goes to a file or to standard output.
 """
 import argparse
 import hashlib
@@ -52,6 +64,11 @@ except ImportError:
     raise SystemExit("adsb needs requests: py -3.10 -m pip install -r requirements.txt")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__":
+    # Run as a script this module is called __main__, and the surveillance package imports it as
+    # adsb. Without this line that import would load a SECOND copy, and a Datum made by one copy
+    # would fail isinstance in the other.
+    sys.modules.setdefault("adsb", sys.modules[__name__])
 from flightplan import DEFAULT_PLAN, Terrain, deviation                               # noqa: E402
 
 from toolpaths import HERE                                                          # noqa: E402
@@ -170,26 +187,45 @@ class FeedHealth:
 
     STATES = ("starting", "healthy", "degraded", "stale", "down")
 
-    def __init__(self, interval):
+    def __init__(self, interval, now=None):
         self.interval = float(interval)
-        self.started = time.time()
+        # The clock is the caller's: wall time for a live feed, simulated time for generated
+        # traffic, which has to age at the simulator's pace and not the room's.
+        self.now = now or time.time
+        self.started = self.now()
         self.last_success = None
         self.failures = 0
         self.total_failures = 0
         self.last_error = None
+        self.missing = None           # why part of the picture is absent, when part of it is
 
     def success(self):
-        self.last_success = time.time()
+        self.last_success = self.now()
         self.failures = 0
         self.last_error = None
+        self.missing = None
 
     def failure(self, why):
         self.failures += 1
         self.total_failures += 1
         self.last_error = why or "the request failed"
+        self.missing = None
+
+    def partial(self, why):
+        """Something arrived, and something did not: several sources, and one has failed.
+
+        What arrived is fresh, so this is not a stale picture. But the part that is missing is
+        exactly where an aircraft could be unseen, so it is "degraded" and an empty sky is not
+        to be trusted, for as long as it lasts."""
+        if not self.missing:
+            self.total_failures += 1
+        self.last_success = self.now()
+        self.failures = 0
+        self.last_error = self.missing = why or "a source failed"
 
     def assess(self, credits_left=None, now=None):
-        now = now or time.time()
+        # "is None" and not "or": a simulated clock starts at zero, and zero is a time.
+        now = self.now() if now is None else now
         grace = 2.0 * self.interval + 5.0
         if self.last_success is None:
             waited = now - self.started
@@ -203,6 +239,8 @@ class FeedHealth:
             age = now - self.last_success
             if age > STALE_AFTER_S:
                 state, why = "stale", "the last good report is %.0f s old" % age
+            elif self.missing and age <= grace:
+                state, why = "degraded", "part of the picture is missing: %s" % self.missing
             elif self.failures or age > grace:
                 state, why = "degraded", "%d request(s) failed in a row: %s" % (
                     self.failures, self.last_error) if self.failures else \
@@ -263,6 +301,16 @@ class Datum:
         if aircraft.baro_m is not None:
             return float(aircraft.baro_m), "barometric, uncorrected for the day's pressure"
         return None, "no altitude reported"
+
+    def to_ellipsoid(self, lon, lat, landscape_m):
+        """The reverse of height() for a geometric altitude: what a GPS would have reported.
+
+        Generated traffic is flown in the landscape's own heights and then reported the way a
+        real transponder reports, above the ellipsoid, so that it comes back through height()
+        like everything else and lands exactly where it was flown."""
+        if self.offset is not None:
+            return float(landscape_m) - self.offset
+        return self.geoid.to_ellipsoid(lon, lat, landscape_m)
 
     def describe(self):
         if self.geoid is not None:
@@ -820,14 +868,20 @@ class Aircraft:
 
     Altitudes are metres as OpenSky reports them, which is above the WGS84 ellipsoid for the
     geometric one. Nothing is converted into this landscape's frame here: that needs the terrain
-    and a datum decision, and both belong to the caller."""
+    and a datum decision, and both belong to the caller.
+
+    TWO TIMES, AND THEY ARE NOT THE SAME. last_contact moves on ANY message from the transponder;
+    time_position moves only when a POSITION arrives, and OpenSky will hand over a position up to
+    fifteen seconds older than the request. Ageing an aircraft from last_contact and dead
+    reckoning it from the moment we asked drew it where it had been: at 60 m/s, fifteen seconds
+    is 900 m. So the age is the age of the position, and it is flown forward from there."""
 
     __slots__ = ("icao24", "callsign", "country", "lon", "lat", "baro_m", "geo_m", "on_ground",
                  "speed_ms", "track_deg", "climb_ms", "last_contact", "squawk", "seen_at",
-                 "category")
+                 "category", "time_position", "position_source")
 
     def __init__(self, **kw):
-        for name in self.__slots__:
+        for name in Aircraft.__slots__:         # not self.__slots__: a subclass adds its own
             setattr(self, name, kw.get(name))
 
     @classmethod
@@ -844,7 +898,9 @@ class Aircraft:
                    speed_ms=row.get("velocity"), track_deg=row.get("true_track"),
                    climb_ms=row.get("vertical_rate"), last_contact=row.get("last_contact"),
                    squawk=row.get("squawk"), seen_at=time.time(),
-                   category=row.get("category"))
+                   category=row.get("category"),
+                   time_position=row.get("time_position"),
+                   position_source=row.get("position_source"))
 
     @property
     def name(self):
@@ -904,11 +960,21 @@ class Aircraft:
             datum = Datum(offset=datum)
         return datum.height(self)[0]
 
+    @property
+    def positioned_at(self):
+        """When the position was true, in the clock of whoever built this: the position's own
+        time when the source gave one, else the last contact, else when it was received."""
+        for value in (self.time_position, self.last_contact, self.seen_at):
+            if value is not None:
+                return float(value)
+        return None
+
     def age_s(self, now=None):
         """How long ago the position was reported, which is not the same as when we asked."""
-        if self.last_contact is None:
+        at = self.positioned_at
+        if at is None:
             return 0.0
-        return max(0.0, (now or time.time()) - float(self.last_contact))
+        return max(0.0, (time.time() if now is None else now) - at)
 
     def project(self, seconds):
         """Where it will be in so many seconds, by dead reckoning, as (lon, lat, altitude).
@@ -930,7 +996,7 @@ class Aircraft:
             altitude += float(self.climb_ms) * seconds
         return lon, lat, altitude
 
-    def as_dict(self, terrain=None, offset=None):
+    def as_dict(self, terrain=None, offset=None, now=None):
         """What the planner draws and what the simulator places.
 
         The landscape frame is included when a terrain is given: north, east and down in metres,
@@ -948,7 +1014,8 @@ class Aircraft:
                "altitude_m": None if altitude is None else round(altitude, 1),
                "on_ground": self.on_ground,
                "speed_ms": self.speed_ms, "track_deg": self.track_deg, "climb_ms": self.climb_ms,
-               "squawk": self.squawk, "age_s": round(self.age_s(), 1),
+               "squawk": self.squawk, "age_s": round(self.age_s(now), 1),
+               "position_source": self.position_source,
                "altitude_from": how,
                "category": self.category, "class": self.kind,
                "class_source": self.classify()[1], "span_m": self.span_m}
@@ -1043,7 +1110,7 @@ def conflicts(mission, terrain, aircraft, horizontal_m=1000.0, vertical_m=300.0,
 # Feeds
 # ---------------------------------------------------------------------------------------------
 
-def aircraft_from_payload(payload):
+def aircraft_from_payload(payload, now=None):
     """The Aircraft in a recorded update, rebuilt from what was written down.
 
     WHY NOT JUST REPLAY THE FILE. A recording holds whatever fields existed the day it was made,
@@ -1051,6 +1118,7 @@ def aircraft_from_payload(payload):
     it back into Aircraft and deriving everything again means a replay behaves exactly like a live
     feed: same fields, same frame, against the landscape that is loaded now."""
     out = []
+    now = time.time() if now is None else now
     for item in payload.get("aircraft", []):
         if item.get("lon") is None or item.get("lat") is None:
             continue
@@ -1060,9 +1128,11 @@ def aircraft_from_payload(payload):
             baro_m=item.get("baro_m"), geo_m=item.get("geo_m"),
             on_ground=item.get("on_ground"), speed_ms=item.get("speed_ms"),
             track_deg=item.get("track_deg"), climb_ms=item.get("climb_ms"),
-            last_contact=time.time() - (item.get("age_s") or 0.0),
-            squawk=item.get("squawk"), seen_at=time.time(),
-            category=item.get("category")))
+            last_contact=now - (item.get("age_s") or 0.0),
+            squawk=item.get("squawk"), seen_at=now,
+            category=item.get("category"),
+            time_position=now - (item.get("age_s") or 0.0),
+            position_source=item.get("position_source")))
     return out
 
 
@@ -1078,24 +1148,145 @@ def write_snapshot(path, payload):
     os.replace(tmp, path)
 
 
-def payload_for(aircraft, terrain, offset, box, server_time, credits_left=None, health=None):
-    return {"format": "maircorridor-traffic/1",
-            "source": "OpenSky Network",
-            "fetched": time.time(),
-            "server_time": server_time,
-            "box": list(box),
-            "altitude_datum": offset.describe() if isinstance(offset, Datum)
-            else {"method": "constant", "offset_m": offset},
-            "vertical_datum": "NAVD88 orthometric metres, the landscape's own",
-            "credits_left": credits_left,
-            "health": health,
-            "frame": {"ned": "north = unreal_x_cm / 100, east = unreal_y_cm / 100, "
-                             "down = -unreal_z_cm / 100",
-                      "plan": getattr(terrain, "path", None)},
-            "aircraft": [a.as_dict(terrain, offset) for a in aircraft]}
+FORMAT = "maircorridor-traffic/2"
 
 
-def table(aircraft, offset, terrain):
+def level_snapshot_path():
+    """Where the level's M-Air Live Traffic actor looks for its file unless told otherwise.
+
+    The actor's default is Unreal's own temporary folder, and that is NOT always Python's. On
+    Windows both are %TEMP%. On Linux, Unreal uses $TMPDIR and otherwise /var/tmp, while Python
+    falls back to /tmp, so a snapshot written to tempfile.gettempdir() there was a file the
+    level never read. This is the one place that knows, and everything that writes for the
+    level asks here."""
+    if sys.platform.startswith("linux"):
+        folder = os.environ.get("TMPDIR") or "/var/tmp"
+    else:
+        folder = tempfile.gettempdir()
+    return os.path.join(folder, "maircorridor_traffic.json")
+
+
+def payload_for(aircraft, terrain, offset, box, server_time, credits_left=None, health=None,
+                source="OpenSky Network", now=None, sim_time=None, synthetic=False, clock="wall",
+                extra=None):
+    """One update, as it is written to the snapshot, to the record and to standard output.
+
+    FORMAT /2 ONLY ADDS. Every key /1 had is still here with the same name and type, because the
+    level's reader takes what it knows and ignores the rest, and a recording made under /1 still
+    replays. What is new: "sources" and "synthetic" for the whole update, "sim_time" and "clock"
+    for traffic that runs on simulated time, and on each aircraft the fields a Track carries
+    (surveillance/model.py)."""
+    now = time.time() if now is None else now
+    rows = [a.as_dict(terrain, offset, now) for a in aircraft]
+    out = {"format": FORMAT,
+           "source": source,
+           "sources": sorted({r.get("source") or source for r in rows} | {source}),
+           "synthetic": bool(synthetic or any(r.get("synthetic") for r in rows)),
+           "fetched": now,
+           "clock": clock,
+           "sim_time": sim_time,
+           "server_time": server_time,
+           "box": list(box),
+           "altitude_datum": offset.describe() if isinstance(offset, Datum)
+           else {"method": "constant", "offset_m": offset},
+           "vertical_datum": "NAVD88 orthometric metres, the landscape's own",
+           "credits_left": credits_left,
+           "health": health,
+           "frame": {"ned": "north = unreal_x_cm / 100, east = unreal_y_cm / 100, "
+                            "down = -unreal_z_cm / 100",
+                     "plan": getattr(terrain, "path", None)},
+           "aircraft": rows}
+    if extra:
+        out.update(extra)
+    return out
+
+
+def for_the_level(payload):
+    """The same update, stamped for the level's reader.
+
+    The level works out how old a snapshot is by comparing "fetched" with the computer's clock.
+    Generated traffic is stamped in simulated seconds, which would read as fifty years old and
+    be dropped on the spot, so the copy that goes to the level carries the wall time it was
+    written at and keeps the simulated one beside it."""
+    if payload.get("clock", "wall") == "wall":
+        return payload
+    out = dict(payload)
+    out["clock_time"] = payload.get("fetched")
+    out["fetched"] = time.time()
+    return out
+
+
+class Picture:
+    """The latest tracks from one source, kept honest: polled, aged, and never emptied by a failure.
+
+    WHY THIS IS ITS OWN THING. The command line and the planner's background Feed used to hold a
+    copy each of the same loop (ask, keep the last good answer on a failure, forget what has gone
+    quiet, assess the health, build the update), and the two copies had drifted: one replayed a
+    recording at its recorded pace and the other did not. There is one copy now, and a source is
+    anything with poll(now) (surveillance/source.py)."""
+
+    def __init__(self, source, terrain, offset, box, forget=120.0, interval=None):
+        self.source = source
+        self.terrain = terrain
+        self.offset = offset
+        self.box = tuple(box)
+        self.forget = float(forget)
+        clock = getattr(source, "clock", None)
+        self.now = clock.now if clock is not None else time.time
+        self.clock_kind = getattr(clock, "kind", "wall")
+        self.health = FeedHealth(interval if interval is not None
+                                 else getattr(source, "interval", DEFAULT_INTERVAL), self.now)
+        self.tracks = []
+        self.fetched_at = None
+        self.credits_left = None
+        self.error = None
+        self.updates = 0
+        self.wait = None              # seconds the source wants before it is asked again
+        self.done = False             # a recording that has reached its end
+        self.payload = None
+
+    def update(self):
+        """Ask the source once and return the update that results, whatever happened."""
+        now = self.now()
+        tracks = error = server_time = sim_time = extra = None
+        try:
+            report = self.source.poll(now)
+            tracks, error = report.tracks, report.error
+            server_time, sim_time, extra = report.server_time, report.sim_time, report.extra
+            self.credits_left = report.credits_left
+            self.wait, self.done = report.wait, report.done
+        except Exception as e:                     # a feed must outlive one bad response
+            error = str(e) or e.__class__.__name__
+        if tracks is None:
+            # A FAILURE IS NOT AN EMPTY SKY. The last good picture stays, ageing and dead
+            # reckoned, and the health says how old it is. The end of a recording is not a
+            # failure either: there is simply nothing newer.
+            if not self.done:
+                self.health.failure(error)
+                self.error = error
+            self.tracks = [a for a in self.tracks if a.age_s(now) <= self.forget]
+        else:
+            self.tracks = [a for a in tracks if a.age_s(now) <= self.forget]
+            self.fetched_at = now
+            self.updates += 1
+            if error:
+                # PART OF THE PICTURE IS MISSING: several sources, and one of them could not
+                # answer. What the others said is taken, and it still counts as a failure, so
+                # the health says why and nobody is told to trust the gaps.
+                self.health.partial(error)
+                self.error = error
+            else:
+                self.health.success()
+                self.error = None
+        self.payload = payload_for(
+            self.tracks, self.terrain, self.offset, self.box, server_time, self.credits_left,
+            self.health.assess(self.credits_left), source=getattr(self.source, "name", "unknown"),
+            now=now, sim_time=sim_time, synthetic=getattr(self.source, "synthetic", False),
+            clock=self.clock_kind, extra=extra)
+        return self.payload
+
+
+def table(aircraft, offset, terrain, now=None):
     lines = ["%-9s %-8s %10s %10s %9s %9s %7s %6s %5s"
              % ("callsign", "icao24", "lon", "lat", "alt m", "agl m", "kt", "trk", "age")]
     for craft in sorted(aircraft, key=lambda a: (a.altitude(offset) or 0.0)):
@@ -1107,7 +1298,7 @@ def table(aircraft, offset, terrain):
                         "-" if (ground is None or altitude is None) else "%.0f" % (altitude - ground),
                         "-" if craft.speed_ms is None else "%.0f" % (craft.speed_ms * 1.94384),
                         "-" if craft.track_deg is None else "%.0f" % craft.track_deg,
-                        craft.age_s()))
+                        craft.age_s(now)))
     return "\n".join(lines)
 
 
@@ -1123,12 +1314,11 @@ class Feed:
     own timer, because tkinter belongs to one thread and a feed that calls into it from another
     will work for a week and then crash during a demonstration."""
 
-    def __init__(self, terrain, box=None, interval=DEFAULT_INTERVAL, offset=None,
+    def __init__(self, terrain, box=None, interval=None, offset=None,
                  pad_km=25.0, forget=120.0, credentials=None, replay=None, snapshot=None,
-                 rotation="exhaustion", credential=None):
+                 rotation="exhaustion", credential=None, source=None):
         self.terrain = terrain
         self.box = tuple(box) if box else box_for(terrain, pad_km)
-        self.interval = max(INTERVAL_FLOOR, float(interval))
         # A Datum: the geoid unless an explicit constant was asked for.
         self.offset = offset if isinstance(offset, Datum) else Datum.default(offset)
         self.forget = float(forget)
@@ -1136,19 +1326,37 @@ class Feed:
         self.rotation = rotation
         self.credential = credential
         self.replay = replay
+        # WHERE THE TRACKS COME FROM. Anything with poll(now): see surveillance/source.py. With
+        # nothing said it is OpenSky, as it always was, or a recording when replay names one.
+        if source is None:
+            if replay:
+                from surveillance.sources.replay import ReplaySource
+                source = ReplaySource(replay, loop=True)
+            else:
+                from surveillance.sources.opensky import OpenSkySource
+                source = OpenSkySource(credentials, quiet=True, rotation=rotation,
+                                       only=credential, box=self.box)
+        self.source = source
+        if interval is None:
+            interval = getattr(source, "interval", DEFAULT_INTERVAL)
+        # The floor is about OpenSky's credits, so it binds only a source that spends them.
+        floor = INTERVAL_FLOOR if getattr(source, "spends_credits", False) else 0.05
+        self.interval = max(floor, float(interval))
         # A file for the level to read. One feed then serves both: asking the network twice for
         # the same aircraft would spend twice the credits for exactly the same answer.
         self.snapshot = snapshot
         self.lock = threading.Lock()
         self.thread = None
         self.stopping = threading.Event()
+        self.picture = Picture(source, terrain, self.offset, self.box, self.forget, self.interval)
+        self.clock = self.picture.now
+        self.health = self.picture.health
         self.aircraft = []            # Aircraft, as last reported
         self.fetched_at = None
         self.credits_left = None
         self.error = None
         self.updates = 0
         self.using = None             # the credential set, once the thread has built one
-        self.health = FeedHealth(self.interval)
 
     # ---- running -----------------------------------------------------------------------------
     def start(self):
@@ -1165,82 +1373,48 @@ class Feed:
     def running(self):
         return bool(self.thread and self.thread.is_alive())
 
+    @property
+    def source_name(self):
+        """What to call the source on screen: whoever shows traffic says where it came from."""
+        return getattr(self.source, "name", "unknown")
+
+    @property
+    def synthetic(self):
+        return bool(getattr(self.source, "synthetic", False))
+
     def _loop(self):
-        if self.replay:
-            self._replay_loop()
+        picture = self.picture
+        try:
+            opened = self.source.open()
+            self.using = getattr(opened, "set", None)
+        except Exception as e:
+            with self.lock:
+                self.health.failure(str(e))
+                self.error = str(e)
             return
-        sky = OpenSky(self.credentials, quiet=True, rotation=self.rotation,
-                      only=self.credential)
-        self.using = sky.set
-        while not self.stopping.is_set():
-            try:
-                aircraft, server_time = sky.states(self.box)
-                now = time.time()
+        try:
+            while not self.stopping.is_set():
+                picture.offset = self.offset      # the window may change the datum as it runs
+                # The asking is done OUTSIDE the lock: a slow answer from the network must not
+                # freeze a window that only wants to redraw what it already has.
+                payload = picture.update()
                 with self.lock:
-                    self.credits_left = sky.credits_left
-                    if server_time is None:
-                        # A FAILURE IS NOT AN EMPTY SKY. The last good picture stays, ageing
-                        # and dead reckoned, and the health says how old it is.
-                        self.health.failure(sky.last_error)
-                        self.error = sky.last_error
-                        keep = [a for a in self.aircraft if a.age_s(now) <= self.forget]
-                        self.aircraft = keep
-                    else:
-                        keep = [a for a in aircraft if a.age_s(now) <= self.forget]
-                        self.health.success()
-                        self.aircraft = keep
-                        self.fetched_at = now
-                        self.error = None
-                        self.updates += 1
-                    health = self.health.assess(self.credits_left)
+                    self.aircraft = list(picture.tracks)
+                    self.fetched_at = picture.fetched_at
+                    self.credits_left = picture.credits_left
+                    self.error = picture.error
+                    self.updates = picture.updates
                 if self.snapshot:
                     try:
-                        write_snapshot(self.snapshot,
-                                       payload_for(keep, self.terrain, self.offset, self.box,
-                                                   server_time, sky.credits_left, health))
+                        write_snapshot(self.snapshot, for_the_level(payload))
                     except OSError as e:
                         with self.lock:
                             self.error = "cannot write %s: %s" % (self.snapshot, e)
-            except Exception as e:                 # a feed must outlive one bad response
-                with self.lock:
-                    self.health.failure(str(e))
-                    self.error = str(e)
-            self.stopping.wait(self.interval)
-
-    def _replay_loop(self):
-        """A recorded feed, for working on any of this with no network and no credits spent."""
-        rows = []
-        try:
-            with io.open(self.replay, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("TRAFFIC "):
-                        line = line[8:]
-                    if line:
-                        rows.append(json.loads(line))
-        except (OSError, ValueError) as e:
-            with self.lock:
-                self.error = "cannot replay %s: %s" % (self.replay, e)
-            return
-        while not self.stopping.is_set() and rows:
-            for row in rows:
-                if self.stopping.is_set():
+                if picture.done:
                     return
-                craft = aircraft_from_payload(row)
-                with self.lock:
-                    self.aircraft = craft
-                    self.fetched_at = time.time()
-                    self.error = None
-                    self.updates += 1
-                    self.health.success()
-                if self.snapshot:
-                    try:
-                        write_snapshot(self.snapshot,
-                                       payload_for(craft, self.terrain, self.offset, self.box,
-                                                   None, None))
-                    except OSError:
-                        pass
-                self.stopping.wait(self.interval)
+                self.stopping.wait(self.interval if picture.wait is None else picture.wait)
+        finally:
+            self.source.close()
 
     # ---- what the window asks for ------------------------------------------------------------
     def now(self):
@@ -1256,10 +1430,13 @@ class Feed:
         if not craft:
             return []
         out = []
+        now = self.clock()
         for one in craft:
-            ahead = max(0.0, time.time() - (one.seen_at or time.time()))
+            # FROM WHEN THE POSITION WAS TRUE, not from when it was fetched: a position can be
+            # fifteen seconds old on arrival, and those seconds were flown too.
+            ahead = min(self.forget, one.age_s(now))
             lon, lat, altitude = one.project(ahead)
-            row = one.as_dict(self.terrain, self.offset)
+            row = one.as_dict(self.terrain, self.offset, now)
             row["lon"], row["lat"] = lon, lat
             # The datum is applied once, where the aircraft was reported; the climb since then is
             # added on top. The separation changes by centimetres over twenty seconds of flight.
@@ -1270,7 +1447,7 @@ class Feed:
                 row.update(in_landscape_frame(self.terrain, lon, lat, altitude, one.track_deg,
                                               one.speed_ms, one.climb_ms))
             row["projected_s"] = round(ahead, 1)
-            row["reported_s_ago"] = round(one.age_s(), 1)
+            row["reported_s_ago"] = round(one.age_s(now), 1)
             out.append(row)
         return out
 
@@ -1289,13 +1466,29 @@ def main():
     ap = argparse.ArgumentParser(description="Real aircraft overhead, in this landscape's frame.")
     ap.add_argument("--once", action="store_true", help="one look, printed as a table")
     ap.add_argument("--watch", action="store_true", help="keep looking until stopped")
-    ap.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,
-                    help="seconds between requests (default 20; 4000 credits a day is one every "
-                         "21.6 s sustained)")
+    ap.add_argument("--source", default="opensky",
+                    help="where the traffic comes from: opensky (the default), mock (the "
+                         "generator, which needs --scenario and no network) or api (an ADS-B "
+                         "API you have chosen, which needs a configuration file). Several at "
+                         "once with commas: api,mock")
+    ap.add_argument("--api-config", metavar="FILE",
+                    help="with --source api: the configuration that names the provider "
+                         "(default: $MAIRCORRIDOR_ADSB_API, or adsb_api.json beside this file)")
+    ap.add_argument("--scenario", help="with --source mock: the scenario file to generate from")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="with --source mock: replaces the scenario's own seed. The same seed "
+                         "and scenario give the same traffic")
+    ap.add_argument("--duration", type=float, default=None,
+                    help="with --source mock: stop after this many simulated seconds")
+    ap.add_argument("--interval", type=float, default=None,
+                    help="seconds between requests (OpenSky: default 20, since 4000 credits a "
+                         "day is one every 21.6 s sustained; mock: default 1)")
     ap.add_argument("--snapshot", help="a JSON file replaced on every update, for the simulator")
     ap.add_argument("--record", help="append every update to this file as JSON lines")
     ap.add_argument("--replay", help="read a recorded file instead of the network")
-    ap.add_argument("--speed", type=float, default=1.0, help="replay faster or slower")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="replay or generate faster or slower; with --source mock, 0 is as fast "
+                         "as it will go")
     ap.add_argument("--plan", default=DEFAULT_PLAN, help="the landscape plan for the frame")
     ap.add_argument("--pad-km", type=float, default=25.0,
                     help="how far beyond the landscape to look (default 25)")
@@ -1325,75 +1518,193 @@ def main():
     # The geoid unless an explicit offset was given; the rest of main uses this, not the number.
     args.altitude_offset = Datum.default(args.altitude_offset, quiet=args.quiet)
 
-    if args.replay:
-        replay(args, terrain, box)
-        return
-
-    sky = OpenSky(args.credentials, quiet=args.quiet, rotation=args.rotation,
-                  only=args.credential)
+    speed = 1.0                    # how many seconds of the source's clock pass per real second
+    sky = None                     # the OpenSky client, when OpenSky is one of the sources
+    kinds = [k.strip().lower() for k in args.source.split(",") if k.strip()]
+    unknown = sorted(set(kinds) - set(SOURCE_KINDS))
+    if unknown or not kinds or len(set(kinds)) != len(kinds):
+        sys.exit("--source is one or more of %s, each once, with commas between: not %r"
+                 % (", ".join(SOURCE_KINDS), args.source))
     if args.check_credentials:
-        check_credentials(sky, box, args)
-        return
-    if not args.quiet:
-        print("credentials %s%s" % (sky.path, " (anonymous)" if sky.anonymous else ""))
-        if len(sky.set.credentials) > 1:
-            print("rotation    %d credentials, %s: %s"
-                  % (len(sky.set.credentials), sky.set.policy,
-                     ", ".join(c.identity for c in sky.set.credentials)))
-        elif sky.set.credentials:
-            print("rotation    one credential, %s" % sky.set.credentials[0].identity)
-        print("box         %.4f %.4f to %.4f %.4f" % box)
-        print("altitude    %s, into the landscape's NAVD88 heights"
-              % args.altitude_offset.summary())
-
-    if args.interval < INTERVAL_FLOOR:
-        sys.exit("an interval under %.0f s will burn the day's credits in an hour; raise it"
-                 % INTERVAL_FLOOR)
-
-    first = True
-    health = FeedHealth(args.interval)
-    last_good = []
-    while True:
-        aircraft, server_time = sky.states(box)
-        now = time.time()
-        if server_time is None:
-            # Keep the last good picture rather than writing an empty sky over it.
-            health.failure(sky.last_error)
-            aircraft = [a for a in last_good if a.age_s(now) <= args.forget]
-            if not args.quiet:
-                print("feed      %s" % health.assess(sky.credits_left)["reason"], flush=True)
-        else:
-            health.success()
-            aircraft = [a for a in aircraft if a.age_s(now) <= args.forget]
-            last_good = aircraft
-        payload = payload_for(aircraft, terrain, args.altitude_offset, box, server_time,
-                              sky.credits_left, health.assess(sky.credits_left))
-        if args.snapshot:
-            write_snapshot(args.snapshot, payload)
-        if args.record:
-            with io.open(args.record, "a", encoding="utf-8", newline="\n") as f:
-                f.write(json.dumps(payload) + "\n")
-        over = [a for a in payload["aircraft"] if a.get("over_landscape")]
-        if args.once or not args.watch:
-            if not args.quiet:
-                print("\n%d aircraft, %d of them over the landscape itself%s\n"
-                      % (len(aircraft), len(over),
-                         "" if sky.credits_left is None else ", %d credits left"
-                         % sky.credits_left))
-                print(table(aircraft, args.altitude_offset, terrain))
-            else:
-                print("TRAFFIC " + json.dumps(payload), flush=True)
+        kinds = ["opensky"]
+    if args.replay:
+        from surveillance.sources.replay import ReplaySource
+        source = ReplaySource(args.replay, speed=args.speed)
+        try:
+            source.open()
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        interval = 1.0
+        if not args.quiet:
+            print("replaying %d updates from %s at %.1fx"
+                  % (len(source.rows), args.replay, args.speed))
+    elif len(kinds) > 1:
+        source, sky = several_sources(kinds, args, box)
+        interval = source.interval
+    elif kinds == ["api"]:
+        source = api_source(args, box, args.interval)
+        interval = source.interval
+        if not args.quiet:
+            print("box         %.4f %.4f to %.4f %.4f" % box)
+            print("altitude    %s, into the landscape's NAVD88 heights"
+                  % args.altitude_offset.summary())
+    elif kinds == ["mock"]:
+        if not args.scenario:
+            sys.exit("--source mock needs --scenario: there are some in surveillance/scenarios")
+        from surveillance.clock import ManualClock
+        from surveillance.sources.mock import MockSource
+        try:
+            source = MockSource.from_file(args.scenario, seed=args.seed, box=box,
+                                          datum=args.altitude_offset, clock=ManualClock())
+        except (OSError, ValueError) as e:
+            sys.exit("cannot use %s: %s" % (args.scenario, e))
+        source.open()
+        interval = source.interval if args.interval is None else max(0.05, args.interval)
+        speed = max(0.0, args.speed)
+        if not args.quiet:
+            print("generating  %s, seed %s. SYNTHETIC: none of these aircraft exist."
+                  % (source.scenario_name, source.seed))
+            print("box         %.4f %.4f to %.4f %.4f" % box)
+    else:
+        from surveillance.sources.opensky import OpenSkySource
+        source = OpenSkySource(args.credentials, quiet=args.quiet, rotation=args.rotation,
+                               only=args.credential, box=box)
+        sky = source.open()
+        if args.check_credentials:
+            check_credentials(sky, box, args)
             return
-        # The planner reads these lines, the same way it reads the flight's own track.
-        print("TRAFFIC " + json.dumps(payload), flush=True)
-        if first and not args.quiet:
-            sustainable = sky.sustainable_interval()
-            if sustainable > args.interval:
-                print("note: %d credits left today, which is one request every %.0f s. Asking "
-                      "every %.0f s will run out before the day does."
-                      % (sky.credits_left or 0, sustainable, args.interval), flush=True)
+        if not args.quiet:
+            print("credentials %s%s" % (sky.path, " (anonymous)" if sky.anonymous else ""))
+            if len(sky.set.credentials) > 1:
+                print("rotation    %d credentials, %s: %s"
+                      % (len(sky.set.credentials), sky.set.policy,
+                         ", ".join(c.identity for c in sky.set.credentials)))
+            elif sky.set.credentials:
+                print("rotation    one credential, %s" % sky.set.credentials[0].identity)
+            print("box         %.4f %.4f to %.4f %.4f" % box)
+            print("altitude    %s, into the landscape's NAVD88 heights"
+                  % args.altitude_offset.summary())
+        interval = DEFAULT_INTERVAL if args.interval is None else args.interval
+        if interval < INTERVAL_FLOOR:
+            sys.exit("an interval under %.0f s will burn the day's credits in an hour; raise it"
+                     % INTERVAL_FLOOR)
+
+    picture = Picture(source, terrain, args.altitude_offset, box, args.forget, interval)
+    clock = getattr(source, "clock", None)
+    recorder = None
+    if args.record:
+        from surveillance.sinks.recorder import Recorder
+        recorder = Recorder(args.record, source)
+        if "api" in kinds and not args.replay and not args.quiet:
+            print("note: recording what a third-party API sends. Keep %s on this computer; do "
+                  "not publish it or put it in a repository." % args.record, flush=True)
+    first = True
+    try:
+        while True:
+            payload = picture.update()
+            if picture.done and payload.get("replayed") is None:
+                return                             # the recording has nothing more in it
+            aircraft = picture.tracks
+            if args.snapshot:
+                write_snapshot(args.snapshot, for_the_level(payload))
+            if recorder:
+                recorder.write(payload)
+            over = [a for a in payload["aircraft"] if a.get("over_landscape")]
+            if picture.error and not args.quiet:
+                print("feed      %s" % payload["health"]["reason"], flush=True)
+            if args.once or not (args.watch or args.replay):
+                if not args.quiet and not args.replay:
+                    print("\n%d aircraft, %d of them over the landscape itself%s\n"
+                          % (len(aircraft), len(over),
+                             "" if picture.credits_left is None else ", %d credits left"
+                             % picture.credits_left))
+                    print(table(aircraft, args.altitude_offset, terrain, picture.now()))
+                else:
+                    print("TRAFFIC " + json.dumps(payload), flush=True)
+                return
+            # The planner reads these lines, the same way it reads the flight's own track.
+            print("TRAFFIC " + json.dumps(payload), flush=True)
+            if first and not args.quiet and sky is not None:
+                sustainable = sky.sustainable_interval()
+                if sustainable > interval:
+                    print("note: %d credits left today, which is one request every %.0f s. "
+                          "Asking every %.0f s will run out before the day does."
+                          % (sky.credits_left or 0, sustainable, interval), flush=True)
             first = False
-        time.sleep(max(INTERVAL_FLOOR, args.interval))
+            if picture.done:
+                return
+            wait = interval if picture.wait is None else picture.wait
+            if hasattr(clock, "advance"):
+                # Generated traffic runs on its own clock, moved on here by exactly one interval
+                # whatever the computer was doing, which is what makes two runs identical.
+                if args.duration is not None and clock.now() + wait > args.duration + 1e-9:
+                    return
+                clock.advance(wait)
+                if speed > 0.0:
+                    time.sleep(wait / speed)
+            else:
+                time.sleep(wait)
+    finally:
+        source.close()
+        if recorder:
+            recorder.close()
+
+
+SOURCE_KINDS = ("opensky", "mock", "api")
+
+
+def api_source(args, box, interval=None):
+    """The ADS-B API source the user has configured, with its terms shown and accepted, or an
+    exit that says what is missing. Nothing is asked of the provider here."""
+    from surveillance.sources.adsbx_api import AdsbxApiSource, find_config
+    path = find_config(args.api_config)
+    try:
+        source = AdsbxApiSource.from_file(path, box=box, interval=interval, quiet=args.quiet)
+        source.open()
+    except ValueError as e:                        # includes the terms not being accepted yet
+        sys.exit("%s\n(configuration: %s)" % (e, path))
+    if not args.quiet:
+        print(source.notice())
+        print("You have accepted %s's terms in %s." % (source.provider, path))
+        for warning in source.warnings:
+            print("note: %s" % warning)
+    return source
+
+
+def several_sources(kinds, args, box):
+    """(one source made of several, the OpenSky client if OpenSky is among them)."""
+    from surveillance.sources.combined import CombinedSource
+    if args.interval is not None or args.duration is not None:
+        sys.exit("--interval and --duration are for one source; with several, each keeps its "
+                 "own pace (an API's is poll_interval_s in its configuration)")
+    sources, sky = [], None
+    for kind in kinds:
+        if kind == "api":
+            sources.append(api_source(args, box))
+        elif kind == "mock":
+            if not args.scenario:
+                sys.exit("mock needs --scenario: there are some in surveillance/scenarios")
+            from surveillance.sources.mock import MockSource
+            try:
+                mock = MockSource.from_file(args.scenario, seed=args.seed, box=box,
+                                            datum=args.altitude_offset)
+            except (OSError, ValueError) as e:
+                sys.exit("cannot use %s: %s" % (args.scenario, e))
+            mock.open()
+            sources.append(mock)
+            if not args.quiet:
+                print("generating  %s, seed %s. SYNTHETIC: those aircraft do not exist, and "
+                      "beside live traffic they are not repeatable to the byte."
+                      % (mock.scenario_name, mock.seed))
+        else:
+            from surveillance.sources.opensky import OpenSkySource
+            opensky = OpenSkySource(args.credentials, quiet=args.quiet, rotation=args.rotation,
+                                    only=args.credential, box=box)
+            sky = opensky.open()
+            sources.append(opensky)
+    if not args.quiet:
+        print("box         %.4f %.4f to %.4f %.4f" % box)
+    return CombinedSource(sources), sky
 
 
 def check_credentials(sky, box, args):
@@ -1433,42 +1744,6 @@ def check_credentials(sky, box, args):
                   "between them replaces a secret; it does not buy more requests. For more "
                   "requests, add a client from a different OpenSky account."
                   % " and ".join(labels))
-
-
-def replay(args, terrain, box):
-    """Play a recorded feed back, for working on any of this without the network or the credits."""
-    rows = []
-    with io.open(args.replay, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("TRAFFIC "):
-                line = line[8:]
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                continue
-    if not rows:
-        sys.exit("nothing to replay in %s" % args.replay)
-    if not args.quiet:
-        print("replaying %d updates from %s at %.1fx" % (len(rows), args.replay, args.speed))
-    previous = None
-    for row in rows:
-        if previous is not None and args.speed > 0:
-            gap = (row.get("fetched", 0) - previous) / args.speed
-            if 0 < gap < 300:
-                time.sleep(gap)
-        previous = row.get("fetched", 0)
-        fresh = payload_for(aircraft_from_payload(row), terrain, args.altitude_offset, box,
-                            row.get("server_time"), None)
-        fresh["replayed"] = True
-        fresh["recorded_at"] = row.get("fetched")
-        if args.snapshot:
-            write_snapshot(args.snapshot, fresh)
-        print("TRAFFIC " + json.dumps(fresh), flush=True)
-        if args.once:
-            return
 
 
 if __name__ == "__main__":

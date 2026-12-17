@@ -1,0 +1,36 @@
+// A sample configuration for live ADS-B from an API (adsb.py --source api). SURVEILLANCE.md
+// has the guide.
+//
+// NOTHING HERE IS SWITCHED ON. No provider is built into the tools: you choose one, you read
+// its terms, and you say so here. To use it:
+//
+//   1. Copy this file to adsb_api.json beside adsb.py (that name is ignored by git), or
+//      anywhere else and name it with --api-config or the MAIRCORRIDOR_ADSB_API variable.
+//   2. Remove the // from the three lines of the provider you have chosen.
+//   3. Read that provider's terms of use. Then, and only then, change accept_terms to true.
+//
+// Any service that answers in the ADS-B Exchange v2 format will do. airplanes.live is the
+// example: its terms are at https://airplanes.live/terms-of-use/ and its API guide at
+// https://airplanes.live/api-guide/ . As published on 2026-12-01 they allow non-commercial use
+// only, one request a second, a radius up to 250 NM, promise no availability, and require users
+// to be 18 or older. Check them yourself; they can change.
+{
+  "adsb": {
+    "api": {
+      // "provider_name": "airplanes.live",
+      // "url_template": "https://api.airplanes.live/v2/point/{lat}/{lon}/{radius_nm}",
+      // "accept_terms": false,
+
+      "poll_interval_s": 2,        // seconds between requests
+      "rate_limit_s": 1,           // the provider's published least time between requests
+      "max_radius_nm": 250         // the provider's largest radius
+
+      // Left out, these are worked out from the landscape:
+      // "lat": 42.29, "lon": -83.45, "radius_nm": 60,
+
+      // For a provider that wants a key. NEVER the key itself: the name of an environment
+      // variable, or a file outside the project, that holds it.
+      // "headers": {"api-auth": "env:MY_PROVIDER_KEY"}
+    }
+  }
+}

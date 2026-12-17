@@ -584,7 +584,10 @@ class MapView(ttk.Frame):
 
         track = craft.get("track_deg")
         heading = math.radians(float(track) if track is not None else 0.0)
-        size = 9.0
+        # GENERATED TRAFFIC IS A DIFFERENT COLOUR and says "sim" beside its name, so that nobody
+        # reads a made-up aircraft as a real one. A small drone is drawn smaller than an aircraft.
+        synthetic = bool(craft.get("synthetic"))
+        size = 6.0 if craft.get("class") == "uav" else 9.0
         # A chevron: nose, then the two trailing corners, then a notch, in screen coordinates
         # where x is east and y is SOUTH, which is why the sine and cosine land where they do.
         shape = [(0.0, -size), (size * 0.62, size * 0.7), (0.0, size * 0.3),
@@ -593,12 +596,14 @@ class MapView(ttk.Frame):
         for dx, dy in shape:
             points.extend((x + dx * math.cos(heading) - dy * math.sin(heading),
                            y + dx * math.sin(heading) + dy * math.cos(heading)))
-        fill = "#d92b2b" if conflict else "#f2c744"
+        fill = "#d92b2b" if conflict else ("#4cc9f0" if synthetic else "#f2c744")
         c.create_polygon(points, fill=fill, outline="#241a00", width=1, tags="map")
         if conflict:
             c.create_oval(x - 16, y - 16, x + 16, y + 16, outline="#d92b2b", width=2, tags="map")
 
         label = craft.get("callsign") or craft.get("icao24") or ""
+        if synthetic:
+            label = "%s (sim)" % label
         height = craft.get("agl_m")
         if height is not None:
             label = "%s  %.0f m agl" % (label, height)

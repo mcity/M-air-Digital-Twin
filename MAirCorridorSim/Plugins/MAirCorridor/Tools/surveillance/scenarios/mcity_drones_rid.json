@@ -1,0 +1,19 @@
+// Small drones flown under Part 107 near Mcity, each broadcasting Remote ID once a second. The
+// operator of each stands where it took off. For working on anything that reads Remote ID before
+// a receiver's data is available. All generated.
+{
+  "format": "maircorridor-scenario/1",
+  "name": "Mcity drones with Remote ID",
+  "seed": 20,
+  "warmup_s": 300,
+  "sites": {
+    "MCITY": {"name": "Mcity test facility", "lon": -83.6985, "lat": 42.3005,
+              "elevation_m": 270.0}
+  },
+  // The position error each drone's broadcast carries, 95 % of the time. Part 89 allows up to
+  // 30.48 m (100 ft) across the ground and 45.72 m (150 ft) in height.
+  "remote_id": {"horizontal_accuracy_m_95": 10.0, "vertical_accuracy_m_95": 15.0},
+  "background": [
+    {"type": "drone_part107", "per_hour": 40, "site": "MCITY"}
+  ]
+}

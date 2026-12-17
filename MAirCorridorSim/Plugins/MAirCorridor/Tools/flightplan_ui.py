@@ -28,7 +28,8 @@ from toolpaths import HERE, tool_command
 # Where the traffic snapshot goes, which is also the default an M-Air Live Traffic actor looks at.
 # Under the user's temporary folder rather than in the repository: it is rewritten every twenty
 # seconds and is worthless a minute later.
-TRAFFIC_SNAPSHOT = os.path.join(tempfile.gettempdir(), "maircorridor_traffic.json")
+TRAFFIC_SOURCES = ("OpenSky Network", "Generated traffic", "A recording", "ADS-B API",
+                   "ADS-B API + generated")
 
 # Which way the aircraft points while it flies, and so where its cameras look. The words the
 # runner understands are the keys; these are what reads sensibly in a window.
@@ -45,6 +46,8 @@ from flightplan import (AGL, MSL, SIM, DEFAULT_PLAN, Mission, Terrain, Waypoint,
 from geodata_ui import Runner                                               # noqa: E402
 from uikit import ScrollColumn, fit_to_screen                              # noqa: E402
 from mapview import MapView                                                 # noqa: E402
+
+TRAFFIC_SNAPSHOT = adsb.level_snapshot_path()      # the level's own default, on any system
 
 MISSIONS = os.path.join(HERE, "missions")
 
@@ -243,13 +246,28 @@ class App(tk.Tk):
         self.summary = ttk.Label(setup, text="", foreground="#444", wraplength=330, justify="left")
         self.summary.pack(anchor="w", pady=(6, 0))
 
-        air = ttk.LabelFrame(box, text="Real traffic overhead", padding=6)
+        air = ttk.LabelFrame(box, text="Traffic overhead", padding=6)
         air.pack(fill="x", pady=(8, 0))
         self.traffic_on = tk.BooleanVar(value=False)
-        tb = ttk.Checkbutton(air, text="Show aircraft from the ADS-B feed",
+        tb = ttk.Checkbutton(air, text="Show aircraft from the traffic source",
                              variable=self.traffic_on, command=self._traffic_toggled)
         tb.state(["!alternate"])
         tb.pack(anchor="w")
+
+        # WHERE THE TRAFFIC COMES FROM. Real aircraft from OpenSky, aircraft generated from a
+        # scenario (none of which exist, and the map says so), or a recording of either.
+        src = ttk.Frame(air)
+        src.pack(fill="x", pady=(4, 0))
+        ttk.Label(src, text="Source:", width=9, anchor="w").pack(side="left")
+        self.traffic_source = tk.StringVar(value=TRAFFIC_SOURCES[0])
+        source_box = ttk.Combobox(src, textvariable=self.traffic_source, state="readonly",
+                                  width=22, values=TRAFFIC_SOURCES)
+        source_box.pack(side="left", padx=2)
+        source_box.bind("<<ComboboxSelected>>", lambda _e: self._traffic_restart())
+        ttk.Button(src, text="File...", width=7,
+                   command=self._traffic_file_chosen).pack(side="right")
+        self.traffic_scenario = os.path.join(HERE, "surveillance", "scenarios",
+                                             "corridor_background.json")
 
         sep = ttk.Frame(air)
         sep.pack(fill="x", pady=(4, 0))
@@ -269,8 +287,6 @@ class App(tk.Tk):
         self.traffic_offset = tk.StringVar(value="")
         ttk.Entry(datum, textvariable=self.traffic_offset, width=6).pack(side="left", padx=2)
         ttk.Label(datum, text="m (blank: geoid model)").pack(side="left")
-        ttk.Button(datum, text="Replay...", width=9,
-                   command=self._traffic_replay).pack(side="right")
 
         feed_line = ttk.Frame(air)
         feed_line.pack(fill="x", pady=(4, 0))
@@ -947,12 +963,17 @@ class App(tk.Tk):
         # One feed, two readers: the map here and the M-Air Live Traffic actor in the level,
         # which reads this file. Two feeds would spend twice the credits on the same aircraft.
         snapshot = TRAFFIC_SNAPSHOT if self.traffic_share.get() else None
-        self.feed = adsb.Feed(self.terrain, offset=self._traffic_datum(),
-                              replay=getattr(self, "traffic_file", None), snapshot=snapshot)
+        try:
+            source, where = self._traffic_source()
+            self.feed = adsb.Feed(self.terrain, offset=self._traffic_datum(), snapshot=snapshot,
+                                  source=source)
+        except (OSError, ValueError) as e:
+            messagebox.showinfo("Traffic", "That source cannot be used: %s" % e, parent=self)
+            self.traffic_on.set(False)
+            self.feed = None
+            return
         self.feed.start()
-        where = "replaying %s" % os.path.basename(self.traffic_file) \
-            if getattr(self, "traffic_file", None) else "asking OpenSky every %.0f s" \
-            % self.feed.interval
+        where = where or "asking OpenSky every %.0f s" % self.feed.interval
         if snapshot:
             self._append("the level can fly these: point an M-Air Live Traffic actor at "
                          "%s\n" % snapshot, "good")
@@ -961,18 +982,74 @@ class App(tk.Tk):
                      % (where, *self.feed.box), "step")
         self._traffic_tick()
 
-    def _traffic_replay(self):
-        """Use a recorded feed instead of the network, which is how this gets worked on offline."""
-        path = filedialog.askopenfilename(parent=self, title="A recorded traffic feed",
-                                          filetypes=[("Recorded feed", "*.jsonl"), ("All", "*.*")])
-        if not path:
-            return
-        self.traffic_file = path
+    def _traffic_source(self):
+        """(the source, words for what it is doing). (None, None) is OpenSky, which Feed builds
+        for itself. Raises OSError or ValueError with a reason worth showing."""
+        chosen = self.traffic_source.get()
+        if chosen == TRAFFIC_SOURCES[2]:
+            if not getattr(self, "traffic_file", None):
+                raise ValueError("choose a recording first, with File...")
+            from surveillance.sources.replay import ReplaySource
+            source = ReplaySource(self.traffic_file, loop=True)
+            source.open()
+            return source, "replaying %s" % os.path.basename(self.traffic_file)
+        api = None
+        if chosen in TRAFFIC_SOURCES[3:5]:
+            # An API the user has configured. No provider is built in, and nothing is asked of
+            # one until its terms are accepted in that file; the refusal says what to do.
+            from surveillance.sources.adsbx_api import AdsbxApiSource
+            api = AdsbxApiSource.from_file(box=adsb.box_for(self.terrain), quiet=True)
+            api.open()
+            if chosen == TRAFFIC_SOURCES[3]:
+                return api, "asking %s every %.0f s" % (api.provider, api.interval)
+        if chosen in (TRAFFIC_SOURCES[1], TRAFFIC_SOURCES[4]):
+            from surveillance.mock.encounters import MissionTimeline
+            from surveillance.sources.mock import MockSource
+            try:
+                # Scripted encounters are placed against the drone; before a flight, that is
+                # where the mission plans it to be.
+                ownship = MissionTimeline(self.mission, self.terrain)
+            except Exception:
+                ownship = None
+            source = MockSource.from_file(self.traffic_scenario, box=adsb.box_for(self.terrain),
+                                          datum=self._traffic_datum(), ownship=ownship)
+            where = "generating '%s', seed %s. SYNTHETIC: none of these aircraft exist" \
+                % (source.scenario_name, source.seed)
+            if api is None:
+                return source, where
+            from surveillance.sources.combined import CombinedSource
+            return CombinedSource([api, source]), "asking %s, and %s" % (api.provider, where)
+        return None, None
+
+    def _traffic_restart(self):
+        """The source changed: if traffic is showing, stop it and start it from the new one."""
         if self.traffic_on.get():
             self.traffic_on.set(False)
             self._traffic_toggled()
             self.traffic_on.set(True)
-        self._traffic_toggled()
+            self._traffic_toggled()
+
+    def _traffic_file_chosen(self):
+        """Choose the scenario to generate from, or the recording to play, whichever the source
+        is. A recording is how this gets worked on with no network; a scenario needs none."""
+        chosen = self.traffic_source.get()
+        if chosen in (TRAFFIC_SOURCES[1], TRAFFIC_SOURCES[4]):
+            path = filedialog.askopenfilename(
+                parent=self, title="A traffic scenario",
+                initialdir=os.path.dirname(self.traffic_scenario),
+                filetypes=[("Scenario", "*.json *.jsonc"), ("All", "*.*")])
+            if not path:
+                return
+            self.traffic_scenario = path
+        else:
+            path = filedialog.askopenfilename(
+                parent=self, title="A recorded traffic feed",
+                filetypes=[("Recorded feed", "*.jsonl"), ("All", "*.*")])
+            if not path:
+                return
+            self.traffic_file = path
+            self.traffic_source.set(TRAFFIC_SOURCES[2])
+        self._traffic_restart()
 
     def _traffic_datum(self):
         """The geoid model, or a constant if one has been typed into the altitude box."""
@@ -1011,7 +1088,13 @@ class App(tk.Tk):
             bits.append("%d credits left today" % feed.credits_left)
         if feed.error:
             bits.append(feed.error)
-        text = ", ".join(bits) + "."
+        # WHOSE TRAFFIC THIS IS, always, and first: a generated sky must never be taken for the
+        # real one, and a provider's data is shown with the provider's name on it.
+        marked = ""
+        if feed.synthetic:
+            several = getattr(feed.source, "kind", None) == "combined"
+            marked = " (the mock ones are SYNTHETIC)" if several else " (SYNTHETIC)"
+        text = "Traffic: %s%s. %s." % (feed.source_name, marked, ", ".join(bits))
         colour = "#444"
         if clashes:
             worst = clashes[0]

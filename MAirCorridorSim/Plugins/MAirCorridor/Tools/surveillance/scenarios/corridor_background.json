@@ -1,0 +1,30 @@
+// A believable ordinary sky over the M-Air corridor: light aircraft, the airport's circuit,
+// airliners in and out of Detroit Metro, the occasional medevac helicopter, and a few small
+// drones near Mcity broadcasting Remote ID. Every aircraft here is generated; none exists.
+//
+// Heights are metres above the landscape's datum (NAVD88). Site positions and elevations are
+// approximate and are for placing generated traffic only: do not navigate by them.
+{
+  "format": "maircorridor-scenario/1",
+  "name": "corridor background",
+  "seed": 7,
+  "warmup_s": 1800,
+  "sites": {
+    "KARB": {"name": "Ann Arbor Municipal Airport", "lon": -83.7456, "lat": 42.2230,
+             "elevation_m": 256.0, "runway_true_deg": 57.0},
+    "KDTW": {"name": "Detroit Metropolitan Wayne County Airport", "lon": -83.3534, "lat": 42.2124,
+             "elevation_m": 196.0},
+    "UM_HOSPITAL": {"name": "University Hospital helipad", "lon": -83.7290, "lat": 42.2838,
+                    "elevation_m": 270.0},
+    "MCITY": {"name": "Mcity test facility", "lon": -83.6985, "lat": 42.3005,
+              "elevation_m": 270.0}
+  },
+  "background": [
+    {"type": "ga_transit", "per_hour": 14},
+    {"type": "ga_pattern", "per_hour": 4, "site": "KARB"},
+    {"type": "airliner_arrival", "per_hour": 16, "site": "KDTW"},
+    {"type": "airliner_departure", "per_hour": 16, "site": "KDTW"},
+    {"type": "helicopter_medevac", "per_hour": 3, "site": "UM_HOSPITAL"},
+    {"type": "drone_part107", "per_hour": 24, "site": "MCITY"}
+  ]
+}

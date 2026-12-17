@@ -1,0 +1,20 @@
+// One light aircraft placed head-on to the drone being flown: 1 km ahead and 100 ft above,
+// thirty seconds into the flight, on a course to pass straight over it. A little background
+// traffic keeps flying around it. All generated.
+//
+// The encounter is placed relative to the ownship, so it needs one: fly_mission.py --traffic
+// gives it the drone's real position, and the planner gives it the mission's planned one.
+{
+  "format": "maircorridor-scenario/1",
+  "name": "head-on encounter",
+  "seed": 3,
+  "warmup_s": 600,
+  "background": [
+    {"type": "ga_transit", "per_hour": 6}
+  ],
+  "encounters": [
+    {"id": "head-on-1", "start_s": 30, "type": "ga_transit",
+     "relative_bearing_deg": 0, "range_m": 1000, "above_m": 30.48,
+     "speed_ms": 50, "aim": "intercept", "duration_s": 120}
+  ]
+}

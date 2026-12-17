@@ -1,0 +1,35 @@
+// The sky and the road around the kidney delivery route, Willow Run to U-M Hospital: ordinary
+// background traffic, and a few written aircraft near the route so there is something to see on
+// the day. Every aircraft here is generated; none exists.
+//
+// Heights are metres above the landscape's datum (NAVD88). Site positions and elevations are
+// approximate and are for placing generated traffic only: do not navigate by them.
+{
+  "format": "maircorridor-scenario/1",
+  "name": "kidney delivery route",
+  "seed": 11,
+  "warmup_s": 900,
+  "sites": {
+    "KARB": {"name": "Ann Arbor Municipal Airport", "lon": -83.7456, "lat": 42.2230,
+             "elevation_m": 256.0, "runway_true_deg": 57.0},
+    "KDTW": {"name": "Detroit Metropolitan Wayne County Airport", "lon": -83.3534, "lat": 42.2124,
+             "elevation_m": 196.0},
+    "KYIP": {"name": "Willow Run Airport", "lon": -83.5304, "lat": 42.2379,
+             "elevation_m": 218.0, "runway_true_deg": 50.0},
+    "UM_HOSPITAL": {"name": "University Hospital helipad", "lon": -83.7290, "lat": 42.2838,
+                    "elevation_m": 270.0},
+    "MCITY": {"name": "Mcity test facility", "lon": -83.6985, "lat": 42.3005,
+              "elevation_m": 270.0},
+    "YPSILANTI": {"name": "Ypsilanti, near the university", "lon": -83.6230, "lat": 42.2530,
+                  "elevation_m": 232.0}
+  },
+  "background": [
+    {"type": "ga_transit", "per_hour": 10},
+    {"type": "ga_pattern", "per_hour": 3, "site": "KARB"},
+    {"type": "ga_pattern", "per_hour": 2, "site": "KYIP"},
+    {"type": "airliner_arrival", "per_hour": 12, "site": "KDTW"},
+    {"type": "airliner_departure", "per_hour": 12, "site": "KDTW"},
+    {"type": "drone_part107", "per_hour": 10, "site": "MCITY"},
+    {"type": "drone_part107", "per_hour": 14, "site": "YPSILANTI"}
+  ]
+}

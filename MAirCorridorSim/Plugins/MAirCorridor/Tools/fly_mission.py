@@ -197,7 +197,7 @@ def client_paths(clone):
     return src, scripts
 
 
-def stage_scene(mission, scripts, terrain, lidar=False, robot=None):
+def stage_scene(mission, scripts, terrain, lidar=False, robot=None, time_scale=1.0):
     """Our configs beside their samples, which is where the client resolves names from. Returns
     that folder and the name of the scene to load.
 
@@ -210,7 +210,12 @@ def stage_scene(mission, scripts, terrain, lidar=False, robot=None):
     <scene>.flight.jsonc; the scene config itself, which other missions share, is left as it is.
     The copy starts paused, so the drone cannot fall before catch_at_start has its controller
     holding it, a mission with its own start has the drone's origin moved there, and robot (a
-    robot config's file name, see chosen_robot) makes the drone that aircraft."""
+    robot config's file name, see chosen_robot) makes the drone that aircraft.
+
+    time_scale above 1 asks the simulator to run faster than the room's clock, by shortening the
+    real time between steps and leaving the step itself alone, so the flight is computed exactly
+    as it would be at 1x. Whether the machine keeps up is another matter: the rate actually
+    achieved is printed during the flight."""
     theirs = os.path.join(scripts, "sim_config")
     if not os.path.isdir(theirs) or not os.path.isdir(SCENE_DIR):
         return theirs, mission.scene
@@ -233,6 +238,13 @@ def stage_scene(mission, scripts, terrain, lidar=False, robot=None):
         # unpauses it, so no time would pass. Simulated time only advances as Unreal renders, so
         # the drone drops for a fraction of a second at most before catch_at_start puts it back.
         scene["clock"]["pause-on-start"] = False
+    if time_scale and abs(float(time_scale) - 1.0) > 1e-6 and not lidar:
+        clock = scene["clock"]
+        if clock.get("type", "steppable") != "steppable":
+            raise SystemExit("--time-scale needs a steppable clock; %s uses %s"
+                             % (mission.scene, clock.get("type")))
+        period = int(clock.get("real-time-update-rate", 3000000))
+        clock["real-time-update-rate"] = max(100000, int(round(period / float(time_scale))))
     start = mission.start_ned(terrain)
     if robot and not os.path.isfile(os.path.join(theirs, robot)):
         raise SystemExit("there is no robot config %s in %s (Tools/drone_configs.py writes one for each "
@@ -807,12 +819,16 @@ async def fly(mission, legs, args, scripts, terrain, intent):
     if getattr(args, "mcity", None):
         set_mcity_view(args.mcity)
     sim_config, scene_name = stage_scene(mission, scripts, terrain, lidar=getattr(args, "lidar", False),
-                                         robot=chosen_robot(mission, args))
+                                         robot=chosen_robot(mission, args),
+                                         time_scale=getattr(args, "time_scale", 1.0))
     client = ProjectAirSimClient(address=args.address)
     dataset = None
     operation = None
     operation_log = None
     lidar = None
+    traffic = None
+    conditions = None
+    weather = None
     try:
         client.connect()
         world = World(client, scene_name, delay_after_load_sec=2, sim_config_path=sim_config)
@@ -895,8 +911,32 @@ async def fly(mission, legs, args, scripts, terrain, intent):
 
         sim = SimClock()
 
+        # GENERATED TRAFFIC, on this flight's own simulated clock. It cannot connect to the
+        # simulator itself (one client at a time, and that is us), so it is handed each position
+        # report below and keeps time from the stamp on it. surveillance/inflight.py.
+        if getattr(args, "traffic", None):
+            from surveillance.inflight import FlightTraffic
+            traffic = FlightTraffic(args.traffic, terrain, out_dir,
+                                    seed=getattr(args, "traffic_seed", None),
+                                    snapshot=getattr(args, "traffic_snapshot", None))
+            print("traffic   %s. SYNTHETIC: none of these aircraft exist." % traffic.describe())
+
+        # THE DAY'S CONDITIONS, for a dispatcher's scenario: the wind where the drone is, set in
+        # the simulator as it goes, and the battery that wind costs, from the same model the
+        # dispatcher's fast run used. dispatch/inflight.py.
+        if getattr(args, "conditions", None):
+            from dispatch.inflight import FlightConditions
+            conditions = FlightConditions(args.conditions, terrain, out_dir)
+            print("conditions %s. SYNTHETIC: a stand-in forecast and airframe."
+                  % conditions.describe())
+            conditions.apply(world, drone)
+
         def observe(north, east, down, sim_ns=None):
             sim.report((north, east, down), sim_ns)
+            if traffic is not None:
+                traffic.observe(north, east, down, sim_ns)
+            if conditions is not None:
+                conditions.observe(north, east, down, sim_ns)
             return operation.observe(north, east, down, sim_ns=sim_ns).as_dict()
 
         if args.track:
@@ -931,6 +971,16 @@ async def fly(mission, legs, args, scripts, terrain, intent):
 
         print("departing from the start", flush=True)
         operation.activate("departing from the start")
+        if conditions is not None:
+            conditions.start()
+
+            async def keep_conditions():
+                """Beside the route: the simulator's wind and battery, kept to the scenario's.
+                Here and not where positions arrive, because only this loop may call it."""
+                while True:
+                    conditions.apply(world, drone)
+                    await asyncio.sleep(1.0)
+            weather = asyncio.create_task(keep_conditions())
 
         # WHICH WAY THE AIRCRAFT POINTS, AND SO WHERE ITS CAMERAS LOOK.
         #
@@ -1046,6 +1096,17 @@ async def fly(mission, legs, args, scripts, terrain, intent):
             operation.cancel("stopped before it finished")
         if operation_log is not None:
             operation_log.close()
+        if traffic is not None:
+            traffic.close()
+        if weather is not None:
+            weather.cancel()
+        if conditions is not None:
+            end = conditions.summary()
+            print("ENERGY_END " + json.dumps(end), flush=True)
+            print("battery   %.0f%% left after %.0f s by the model; the reserve is %.0f%%: %s"
+                  % (end["battery_end_pct"], end["flown_s"], end["min_reserve_pct"],
+                     "met" if end["meets_reserve"] else "NOT MET"), flush=True)
+            conditions.close()
         lidar_status = None
         if lidar is not None:
             try:
@@ -1184,8 +1245,50 @@ def main():
                     help="which way the aircraft points, and so where its cameras look: along the "
                          "direction of travel, at the waypoint being flown to, or left alone "
                          "(default: what the mission says)")
+    ap.add_argument("--traffic", metavar="SCENARIO",
+                    help="fly with generated traffic from this scenario file (there are some in "
+                         "surveillance/scenarios). It keeps the simulator's time, scripted "
+                         "encounters are placed against the drone's real position, and it is "
+                         "written for the level to show and into the flight folder")
+    ap.add_argument("--conditions", metavar="SCENARIO",
+                    help="fly in a dispatcher scenario's conditions (there are some in "
+                         "dispatch/scenarios): its wind is set in the simulator as the drone "
+                         "goes, and the battery that wind costs is modelled, printed as ENERGY "
+                         "lines and written to energy.jsonl. See DISPATCH_DEMO.md")
+    ap.add_argument("--time-scale", type=float, default=1.0, metavar="N",
+                    help="ask the simulator to run N times faster than real time (default 1). "
+                         "The rate actually achieved depends on the machine and is printed")
+    ap.add_argument("--traffic-seed", type=int, default=None,
+                    help="replaces the scenario's own seed")
+    ap.add_argument("--traffic-snapshot", metavar="FILE", default=None,
+                    help="where the level reads traffic from (default: the M-Air Live Traffic "
+                         "actor's own default)")
     args = ap.parse_args()
     wind_up_on_signal()
+    if args.conditions:
+        if not os.path.isfile(args.conditions):
+            candidate = os.path.join(HERE, "dispatch", "scenarios", args.conditions)
+            if os.path.isfile(candidate):
+                args.conditions = candidate
+        try:
+            from dispatch.scenario import Scenario
+            Scenario.load(args.conditions)
+        except Exception as e:
+            sys.exit("cannot use the conditions scenario %s: %s" % (args.conditions, e))
+    if not 0.1 <= args.time_scale <= 16.0:
+        sys.exit("--time-scale is between 0.1 and 16")
+    if args.traffic:
+        if not os.path.isfile(args.traffic):
+            candidate = os.path.join(HERE, "surveillance", "scenarios", args.traffic)
+            for name in (candidate, candidate + ".json"):
+                if os.path.isfile(name):
+                    args.traffic = name
+                    break
+        try:
+            from surveillance.sources.mock import load_scenario
+            load_scenario(args.traffic)
+        except (OSError, ValueError) as e:
+            sys.exit("cannot use the traffic scenario %s: %s" % (args.traffic, e))
 
     # run.cmd can be started from the project root as well as from here, so a mission named
     # without a folder that is not where it was run from is looked for in missions/, the planner's.

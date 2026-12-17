@@ -17,6 +17,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import tkinter as tk
@@ -370,7 +371,11 @@ class App(tk.Tk):
         Its own window on purpose: it runs for as long as the editor is open, it prints what it
         is doing, and closing it is how it stops. Burying that in this log would hide a thing
         that spends credits."""
-        snapshot = os.path.join(tempfile.gettempdir(), "maircorridor_traffic.json")
+        # The level's actor reads from Unreal's temporary folder, which on Linux is $TMPDIR or
+        # /var/tmp and not Python's /tmp (adsb.level_snapshot_path says the same).
+        folder = (os.environ.get("TMPDIR") or "/var/tmp") if sys.platform.startswith("linux") \
+            else tempfile.gettempdir()
+        snapshot = os.path.join(folder, "maircorridor_traffic.json")
         if not tool_exists("adsb.py"):
             self._say("adsb.py is missing", "error")
             return
